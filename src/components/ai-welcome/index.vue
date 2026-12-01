@@ -60,6 +60,12 @@ const props = defineProps({
   flying: { type: Boolean, default: false },
   /** 已到顶：logo 淡出，由对话页自己的灵动岛图标接上，避免最后 1-2px 的跳变被看见 */
   landed: { type: Boolean, default: false },
+  /**
+   * 长按语音录音中（页面用 voiceHoldActive 把欢迎层暂时留着）。
+   * 这时 logo 已经落到灵动岛，欢迎层只是背景：标题 / 标语 / 输入条 / 快捷入口
+   * 不能再淡回来压住对话页，等松手（语音结束）再交还。
+   */
+  holding: { type: Boolean, default: false },
   /** logo 的目标 transform（由父页面按灵动岛实际坐标算出） */
   logoStyle: { type: Object as PropType<Record<string, string>>, default: () => ({}) },
   /**
@@ -411,6 +417,7 @@ onBeforeUnmount(() => {
       'welcome--leaving': leaving,
       'welcome--flying': flying,
       'welcome--landed': landed,
+      'welcome--holding': holding,
       'welcome--dark': dark,
       'welcome--pure': pureMode,
     }"
@@ -677,6 +684,19 @@ onBeforeUnmount(() => {
 .welcome--flying .welcome__disclaimer {
   opacity: 0;
   transition: opacity 320ms cubic-bezier(0.55, 0, 1, 0.45);
+}
+
+/* 长按录音期间（欢迎层被页面暂时留着）：logo 落到灵动岛后，标题 / 标语 / 底部输入条 /
+   快捷入口保持收起。--flying 一移除它们就会淡回来，直接压在对话页上；
+   语音结束（holding 解除）后这条失效，回到初始页时输入条与胶囊照常显示。 */
+.welcome--holding.welcome--landed .welcome__title,
+.welcome--holding.welcome--landed .welcome__caption,
+.welcome--holding.welcome--landed .welcome__nav,
+.welcome--holding.welcome--landed .welcome__composer,
+.welcome--holding.welcome--landed .welcome__disclaimer {
+  opacity: 0;
+  transition: none;
+  pointer-events: none;
 }
 
 /* ===== 起飞瞬间的文字扭曲 =====

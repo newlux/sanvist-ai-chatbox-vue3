@@ -1448,6 +1448,7 @@ const startVoiceQueryFromGesture = useVoiceQueryGesture({
       :leaving="welcomeLeaving || !showWelcome"
       :flying="welcomeFlying"
       :landed="welcomeLanded || !showWelcome"
+      :holding="voiceHoldActive"
       :logo-style="welcomeLogoStyle"
       :dark="isDark"
       duplex-enabled

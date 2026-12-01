@@ -42,6 +42,7 @@ const visibleBlocks = computed(() => {
     <template v-for="block in visibleBlocks" :key="block.id">
       <AnswerBlock
         v-if="block.type === 'answer'"
+        :block-id="block.id"
         :content="String(block.payload.content || '')"
         :streaming="!block.complete"
         :replayed="Boolean(block.payload.replayed)"

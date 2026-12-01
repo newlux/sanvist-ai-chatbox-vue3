@@ -97,6 +97,38 @@ for (const type of ['image', 'guide-suggestion']) {
   });
 }
 
+/** 轮询等待某个条件成立（避免固定 sleep 造成的偶发失败） */
+async function waitFor(predicate, timeout = 4000) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeout) {
+    if (predicate()) return true;
+    await new Promise(resolve => setTimeout(resolve, 25));
+    await nextTick();
+  }
+  return predicate();
+}
+
+test('图片在前一段正文打完就出现，后面正文继续逐字，参考资料仍等整轮收尾', async t => {
+  const loading = ref(true);
+  const f = mount(t, [
+    { id: 'a1', type: 'answer', complete: false, payload: { content: '前一段正文' } },
+    { id: 'img', type: 'image', complete: true, payload: { items: [{}] } },
+    { id: 'a2', type: 'answer', complete: false, payload: { content: '后一段正文'.repeat(16) } },
+    { id: 'src', type: 'source', complete: true, payload: { evidence: [{}] } },
+  ], loading);
+
+  await nextTick();
+  assert.equal(Boolean(f.find('image')), false, '前一段还在逐字时图片不出现');
+
+  assert.equal(await waitFor(() => Boolean(f.find('image')), 2000), true, '前一段打完图片就出现');
+  assert.ok(f.count.value > 0, '图片出现时后一段仍在逐字，队列没有被打断');
+  assert.equal(Boolean(f.find('source')), false, '参考资料仍等整轮正文收尾');
+
+  loading.value = false;
+  assert.equal(await waitFor(() => Boolean(f.find('source')), 6000), true);
+  assert.deepEqual(f.errors, []);
+});
+
 test('流式生成结束后才展示参考和追问，释放显示时不会重新启动正文打字', async t => {
   const loading = ref(true);
   const f = mount(t, [

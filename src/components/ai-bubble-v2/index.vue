@@ -16,6 +16,7 @@ import { getVoiceInputLanguage } from "@/utils/asr/voice-language";
 import { openImagePreview, toInlineImageUrl } from "@/utils/image-preview";
 import { createLogger } from "@/utils/logger";
 import { animateVoiceMessageArrival, readVoiceMessageOrigin, resolveMotionElement } from "@/utils/voice-message-motion";
+import { createTypingQueue } from "@/utils/ai-stream/typingQueue";
 import AiContentBlocks from "./AiContentBlocks.vue";
 
 defineOptions({ name: "AiBubbleV2" });
@@ -319,6 +320,17 @@ const answerTypingCount = ref(0);
 provide("ai-bubble-answer-typing", answerTypingCount);
 
 /**
+ * 正文逐字揭示的「顺序令牌」（实现见 utils/ai-stream/typingQueue）。
+ *
+ * 一轮回答经常被拆成多个正文块（正文中间夹了图片 / 表格 / 参考资料时，解析层会在断点后
+ * 新开 answer-1、answer-2）。每个块都有自己的打字机，不给队列就是「图片上下两段各打各的」。
+ * 这里把队列挂在气泡上，AnswerBlock 逐块申请令牌，前一块追平后交棒。
+ */
+const typingQueue = createTypingQueue();
+provide("ai-bubble-typing-gate", typingQueue);
+provide("ai-bubble-typewriter-busy", typingQueue.busy);
+
+/**
  * 气泡外的追问区（推荐问题）是否该出现：与 AiContentBlocks 的选项压制同一口径 ——
  * 本轮生成结束（loading=false）且正文不再逐字，才把推荐问题摆出来。
  *
@@ -328,7 +340,8 @@ provide("ai-bubble-answer-typing", answerTypingCount);
 const suggestionsVisible = computed(() => !isUser.value
   && suggestionBlocks.value.length > 0
   && !props.loading
-  && answerTypingCount.value === 0);
+  && answerTypingCount.value === 0
+  && !typingQueue.busy.value);
 
 /**
  * 正文是否已经收尾（本轮不再生成、也不再逐字）。
@@ -338,7 +351,9 @@ const suggestionsVisible = computed(() => !isUser.value
  * 这里统一往上抛一条「收尾」事件，由消息列表据此延后渲染，保证
  * 「正文 → 参考资料 → 选项 → 甘特卡」的先后顺序。
  */
-const bodySettled = computed(() => !props.loading && answerTypingCount.value === 0);
+const bodySettled = computed(() => !props.loading
+  && answerTypingCount.value === 0
+  && !typingQueue.busy.value);
 watch(bodySettled, settled => emit("body-settled", settled), { immediate: true });
 
 /**

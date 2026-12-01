@@ -208,6 +208,7 @@ function onGuideCheckShare(payload: { element: HTMLElement | null }) {
        落定动画跟着重放，思考过程中这行字就会明暗闪烁 -->
   <AnswerBlock
     v-if="block.type === 'answer' || block.type === 'tips'"
+    :block-id="block.id"
     :content="block.payload.content || ''"
     :streaming="!block.complete"
     :replayed="Boolean(block.payload.replayed)"
