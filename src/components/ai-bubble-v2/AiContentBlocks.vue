@@ -99,8 +99,17 @@ const renderVoiceBlock = useChatScope() !== "task";
  */
 const answerTypingCount = inject<Ref<number> | null>("ai-bubble-answer-typing", null);
 const bodyTyping = computed(() => Boolean(answerTypingCount?.value));
-/** 正文未收尾：生成中（loading）或正在逐字（bodyTyping）都算 */
-const bodyPending = computed(() => Boolean(props.loading) || bodyTyping.value);
+/**
+ * 同一轮还有正文在排队等逐字（见 ai-bubble-v2 的 typingOwner）。
+ *
+ * 多段正文现在是串行打的：前一段追平、下一段还没拿到令牌的那一帧，`answerTypingCount`
+ * 会短暂归零。只看计数的话，参考资料 / 图片会在这个缝隙里冒出来又立刻被压回去。
+ */
+const typewriterBusy = inject<Ref<boolean> | null>("ai-bubble-typewriter-busy", null);
+/** 正文未收尾：生成中（loading）、正在逐字（bodyTyping）或还有正文在排队 */
+const bodyPending = computed(() => Boolean(props.loading)
+  || bodyTyping.value
+  || Boolean(typewriterBusy?.value));
 
 /** 需要等正文打完才出现的选项类块 */
 const OPTION_BLOCK_TYPES = new Set(["ask-slot", "suggestion", "guide-suggestion", "assistant-navigation"]);
@@ -237,6 +246,61 @@ function itemTyping(item: any) {
 }
 
 /**
+ * 正文逐字队列的令牌持有者（见 ai-bubble-v2 的 typingOwner）。
+ *
+ * 光看 typingMap 不够：前一块刚交棒、下一块还没开始吐的那一帧，它的 typing 仍是 false；
+ * 光看「有没有字在打」会把「刚拿到令牌、还没吐字」的段落误判成已经打完。
+ */
+const typingGate = inject<{ owner: Ref<string> } | null>("ai-bubble-typing-gate", null);
+
+/** 某一项里是否还有正文没打完（正在逐字，或刚拿到令牌还没开始吐） */
+function itemHasPendingText(item: any) {
+  const owner = typingGate?.owner.value || "";
+  const blocks: AiBlock[] = item?.type === "answer-group"
+    ? (Array.isArray(item.blocks) ? item.blocks : [])
+    : (item ? [item] : []);
+  return blocks.some((block) => {
+    if (block?.type !== "answer") return false;
+    // 空正文不占位（重放会留下 content 为空的 answer 占位块），不能拿它挡住后面的图片
+    if (!String(block.payload?.content || "").trim()) return false;
+    if (typingMap.value[block.id]) return true;
+    if (owner && block.id === owner) return true;
+    // 还没上报过状态：先当作还在打（首帧安全），下一帧拿到 false 就会放行
+    return typingMap.value[block.id] === undefined;
+  });
+}
+
+/**
+ * 图片块按**位置**放行：只要它前面的正文都打完了就挂载。
+ *
+ * 之前图片和参考资料一样，被压到整轮收尾（!bodyPending）才出现。
+ * 正文中间夹图时（见 tests/test.log：第一段正文 → image → 第二段正文 → source），
+ * 第一段打完后图不出现、第二段接着打，直到全部打完图才一起冒出来，图文顺序就乱了。
+ * 改为按位置判断后，顺序是「第一段打完 → 图片出现 → 第二段继续打」；
+ * 多图多段各自独立（每张图只看它前面的正文）。
+ *
+ * 整轮收尾（!bodyPending）时无条件放行，兜住任何状态异常导致图片一直不出的情况。
+ */
+function isImageReady(index: number) {
+  if (!bodyPending.value) return true;
+  const items = renderItems.value;
+  for (let i = 0; i < index; i += 1) {
+    if (itemHasPendingText(items[i])) return false;
+  }
+  return true;
+}
+
+/**
+ * 延后块什么时候出现：
+ * - 图片：前面的正文打完就出现（不等整轮收尾）；
+ * - 参考资料 / 选项类：仍等整轮正文收尾（它们本来就排在回答末尾）。
+ */
+function isDeferredVisible(block: AiBlock, index: number) {
+  if (isMediaBlock(block)) return isImageReady(index);
+  return !bodyPending.value;
+}
+
+/**
  * 顺序闸门：第一个「前面还有正文在打字」的表格 / 图表，连同它后面的一切先不渲染，
  * 等文字打完再一次性放出来。后面的段落此时才挂载、才开始自己的打字机，
  * 顺序不会错（不会出现「表格还没出、表格后的文字先冒出来」再被顶下去）。
@@ -353,7 +417,7 @@ watch(
 <template>
   <view ref="rootRef" class="ai-content-blocks" :style="holdStyle">
     <!-- key 必须落在 template 上：放到分支子节点上编译到小程序会丢掉 a:key，只能按下标 diff -->
-    <template v-for="item in visibleItems" :key="item.id">
+    <template v-for="(item, index) in visibleItems" :key="item.id">
       <AnswerGroupBlock
         v-if="item.type === 'answer-group'"
         :blocks="item.blocks"
@@ -361,7 +425,7 @@ watch(
         @typing="onBlockTyping"
       />
       <AiBlockRenderer
-        v-else-if="noAnswerGroup || !isDeferredBlock(item) || !bodyPending"
+        v-else-if="noAnswerGroup || !isDeferredBlock(item) || isDeferredVisible(item, index)"
         :block="item"
         :class="{
           'ai-content-blocks__option': isOptionBlock(item),

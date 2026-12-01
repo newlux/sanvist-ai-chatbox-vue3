@@ -14,6 +14,14 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 export interface TypewriterOptions {
   /** 总开关（函数形式，便于随外部状态实时判断）。false 时直接整体显示，不做逐字 */
   enabled?: () => boolean;
+  /**
+   * 暂停：开关是打开的，但本块此刻不该往外吐字。
+   *
+   * 用于「同一轮多段正文排队逐字」（见 AnswerBlock 的顺序令牌）：还没轮到的块保持空白，
+   * 轮到之后从第一个字开始；交出令牌后已经打出来的字保持可见，不会被整段覆盖。
+   * 与 enabled 的区别就在这里 —— enabled 为 false 时 visible 直接返回整段文本。
+   */
+  paused?: () => boolean;
   /** 每帧间隔（ms），默认 40（≈25 字/秒的基础速度） */
   tickMs?: number;
   /** 追平当前积压所需的帧数，默认 50（40ms × 50 = 2 秒内一定追平任意长度的整段文本） */
@@ -32,6 +40,7 @@ export function useTypewriter(source: () => string, options: TypewriterOptions =
   const tickMs = options.tickMs ?? 40;
   const catchUpTicks = Math.max(1, options.catchUpTicks ?? 50);
   const enabled = () => Boolean(options.enabled?.());
+  const paused = () => Boolean(options.paused?.());
 
   /** 已经放出的字数（打字进度） */
   const revealed = ref(0);
@@ -80,6 +89,16 @@ export function useTypewriter(source: () => string, options: TypewriterOptions =
       return;
     }
     /**
+     * 排队中（同一轮的多段正文串行逐字，见 AnswerBlock 的 typingTurn）：
+     * 只停住，不动进度 —— 还没轮到的块 revealed 停在 0（visible 为空），
+     * 交出令牌的块 revealed 停在末尾（visible 是整段），两种都不会跳字。
+     */
+    if (paused()) {
+      previousText = text;
+      stop();
+      return;
+    }
+    /**
      * 不是在上一次文本后面追加（整段覆盖 / 清空 / 换了一段正文）时，只把进度退回到
      * 新旧文本的公共前缀长度，**不直接清零**。
      *
@@ -119,6 +138,8 @@ export function useTypewriter(source: () => string, options: TypewriterOptions =
    *   否则再次打开时拿的是关闭前的旧文本，等于把「开关关闭期间已经换过一遍的内容」误判成整段替换。
    */
   watch(() => enabled(), sync);
+  /** 排到队首（paused 由真变假）接着往下打；交棒后停住 */
+  watch(() => paused(), sync);
 
   const visible = computed(() => {
     const text = source() || "";

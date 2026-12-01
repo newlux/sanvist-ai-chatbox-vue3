@@ -26,6 +26,8 @@ const props = defineProps({
    * 思考阶段的「气泡内明暗闪烁」就是它（见 ai-bubble-v2 的思考期排查结论）。
    */
   settle: { type: Boolean, default: null },
+  /** 块 id：参与气泡级「正文逐字顺序令牌」的排队（见下方 typingTurn） */
+  blockId: { type: String, default: "" },
 });
 
 const emit = defineEmits(["typing"]);
@@ -89,8 +91,73 @@ const typewriterActive = computed(() => typewriterLatched.value && !replayedAsFi
 const settleEnabled = computed(() =>
   props.settle === null ? !typewriterActive.value : props.settle,
 );
+/**
+ * 同一轮回答可能被拆成多个正文块：正文中间夹了图片 / 表格 / 图表 / 参考资料时，解析层会在
+ * 断点后新开 `answer-1`、`answer-2`（见 chatStreamParser 的 message 分支）。每个块各自持有
+ * 一个 useTypewriter，气泡级开关一打开就同时从第一个字开打 —— 观感是「图片上下两段各打各的」，
+ * 而不是从头到尾连续的一整段。
+ *
+ * 气泡 provide 了一条先进先出的令牌队列（见 ai-bubble-v2 的 typingOwner）：拿到令牌的块逐字，
+ * 其余块原地等着（paused），前一块追平后交棒。排队顺序 = 组件挂载顺序 = 块在回复里的阅读顺序。
+ */
+interface TypingGate {
+  owner: Ref<string>;
+  request: (id: string) => void;
+  release: (id: string) => void;
+}
+const typingGate = inject<TypingGate | null>("ai-bubble-typing-gate", null);
+const blockKey = computed(() => String(props.blockId || ""));
+/** 轮到本块逐字了吗：没有队列（听播 / guide-pc 等）或本块压根不走打字机时恒为 true */
+const typingTurn = computed(() => {
+  if (!typewriterActive.value || !typingGate || !blockKey.value) return true;
+  return typingGate.owner.value === blockKey.value;
+});
 const { visible, typing } = useTypewriter(() => props.content, {
   enabled: () => typewriterActive.value,
+  // 排队期间只是停住：不能用 enabled 关，那会让排队的段落先整段铺出来、轮到再从头打
+  paused: () => !typingTurn.value,
+});
+
+/**
+ * 空正文不排队：`answer_layout` 覆盖后会留下 content 为空的 answer 占位，
+ * 它拿到令牌却永远吐不出字，会把后面整条队列卡死。
+ */
+function canRequest() {
+  return Boolean(typingGate && blockKey.value && props.content.trim());
+}
+
+/**
+ * 排队：放在 onMounted 而不是 setup 里 immediate —— request 会写气泡那边的 ref，
+ * 在父组件渲染过程中改状态会多触发一轮更新。挂载顺序就是块在回复里的顺序。
+ */
+onMounted(() => {
+  if (!typewriterActive.value || !canRequest()) return;
+  typingGate?.request(blockKey.value);
+});
+
+// 重放块（replayed）从「走打字机」翻成「整段显示」时让出令牌
+watch(typewriterActive, (active) => {
+  if (!typingGate || !blockKey.value) return;
+  if (!active) {
+    typingGate.release(blockKey.value);
+    return;
+  }
+  if (canRequest()) typingGate.request(blockKey.value);
+});
+
+/** 内容后到（挂载时还是空块）补一次入队，否则令牌一直在别人手里，本块永远不动 */
+watch(() => props.content, (text) => {
+  if (!typingGate || !blockKey.value || !typewriterActive.value) return;
+  if (!String(text || "").trim()) return;
+  if (typingGate.owner.value === blockKey.value) return;
+  typingGate.request(blockKey.value);
+});
+
+// 开始吐字时占住令牌（幂等）；追平后交棒给下一段
+watch(typing, (on, previous) => {
+  if (!typingGate || !blockKey.value) return;
+  if (on) typingGate.request(blockKey.value);
+  else if (previous) typingGate.release(blockKey.value);
 });
 
 /**
@@ -133,6 +200,11 @@ onBeforeUnmount(() => {
   if (!typingReporter || !reportedTyping) return;
   reportedTyping = false;
   typingReporter.value = Math.max(0, typingReporter.value - 1);
+});
+// 打字中途被卸载（切会话 / 块被摘掉）要让出令牌，否则排在后面的正文永远轮不到
+onBeforeUnmount(() => {
+  if (!typingGate || !blockKey.value) return;
+  typingGate.release(blockKey.value);
 });
 </script>
 
