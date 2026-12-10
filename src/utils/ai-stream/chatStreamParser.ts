@@ -84,19 +84,20 @@ function upsertBlock(
 }
 
 /**
- * 图片块的 upsert：命中已有块时把本次 items **合并**（去重），而不是像 upsertBlock 那样
+ * 媒体块（图片 / 视频）的 upsert：命中已有块时把本次 items **合并**（去重），而不是像 upsertBlock 那样
  * 整体替换 payload——重放/合并的 image 事件可能带多张图，直接覆盖会丢掉流式阶段已有的图。
  * 未命中时按原样新建，位置落在数组末尾（与 upsertBlock 一致）。
  */
-function upsertImageBlocks(
+function upsertMediaBlocks(
   blocks: AiBlock[],
   id: string,
+  type: "image" | "video",
   items: unknown[],
   fallbackIndex: number,
 ): AiBlock[] {
   const index = blocks.findIndex(block => block.id === id);
   if (index < 0) {
-    return [...blocks, { id, type: "image", payload: { items }, complete: true }];
+    return [...blocks, { id, type, payload: { items }, complete: true }];
   }
 
   const existing = blocks[index];
@@ -111,6 +112,19 @@ function upsertImageBlocks(
   const nextBlocks = [...blocks];
   nextBlocks[index] = { ...existing, payload: { ...existing.payload, items: merged }, complete: true };
   return nextBlocks;
+}
+
+/**
+ * 媒体事件的 items 归一化：新协议是 `{ items: [...] }`，老协议是单条 `{ url }` 平铺。
+ * 没有 url 的项直接丢掉，避免渲染出空卡片。
+ */
+function readMediaItems(data: Record<string, unknown> | undefined, type: "image" | "video") {
+  const items = Array.isArray(data?.items)
+    ? data.items.filter(item => Boolean((item as Record<string, unknown> | undefined)?.url))
+    : [];
+  if (items.length) return items;
+  const url = String(data?.url || "").trim();
+  return url ? [{ ...data, type }] : [];
 }
 
 /**
@@ -581,7 +595,8 @@ function reduceEventToBlocks(
     }
     case "image": {
       const imageIndex = blocks.filter(block => block.type === "image").length;
-      const items = Array.isArray(event.data?.items) ? event.data.items : [];
+      const items = readMediaItems(event.data, "image");
+      if (!items.length) return base;
       /**
        * 图片块的稳定 id 只按「首张图的 chunk_id」生成，而不是用全部 chunk_id 拼一串。
        *
@@ -599,16 +614,20 @@ function reduceEventToBlocks(
       const imageId = stablePayloadId("image", firstChunkId ? [firstChunkId] : [], imageIndex);
       return {
         ...base,
-        blocks: upsertImageBlocks(blocks, imageId, items, imageIndex),
+        blocks: upsertMediaBlocks(blocks, imageId, "image", items, imageIndex),
         receivedContent: true,
       };
     }
     case "video": {
       const videoIndex = blocks.filter(block => block.type === "video").length;
-      const videoId = stablePayloadId("video", [event.data?.chunk_id], videoIndex);
+      const items = readMediaItems(event.data, "video");
+      if (!items.length) return base;
+      // 与图片同一套稳定 id：按首条视频的 chunk_id 锚定，重放时命中已有块而不是再追加一个
+      const firstChunkId = String((items[0] as Record<string, unknown> | undefined)?.chunk_id || "").trim();
+      const videoId = stablePayloadId("video", firstChunkId ? [firstChunkId] : [], videoIndex);
       return {
         ...base,
-        blocks: upsertBlock(blocks, videoId, "video", event.data, true),
+        blocks: upsertMediaBlocks(blocks, videoId, "video", items, videoIndex),
         receivedContent: true,
       };
     }

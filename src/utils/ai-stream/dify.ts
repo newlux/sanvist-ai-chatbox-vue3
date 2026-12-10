@@ -197,7 +197,13 @@ function parseGuideBlock(value: Record<string, unknown> | null): { type: GuideBl
     return items.length ? { type: "image", payload: { items } } : null;
   }
   if (type === "video") {
-    return data.url ? { type: "video", payload: data } : null;
+    // 新协议（与 image 同形）：data.items[{ url, caption, chunk_id, poster }]；
+    // 兼容老协议的单条 data.url。
+    const items = Array.isArray(data.items)
+      ? data.items.filter(item => asRecord(item)?.url)
+      : [];
+    if (items.length) return { type: "video", payload: { items } };
+    return data.url ? { type: "video", payload: { items: [{ ...data }] } } : null;
   }
   if (type === "source") {
     const evidence = Array.isArray(data.evidence) ? data.evidence.filter(item => asRecord(item)?.url) : [];

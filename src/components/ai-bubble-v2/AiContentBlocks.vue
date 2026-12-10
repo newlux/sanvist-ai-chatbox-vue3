@@ -115,14 +115,14 @@ const bodyPending = computed(() => Boolean(props.loading)
 const OPTION_BLOCK_TYPES = new Set(["ask-slot", "suggestion", "guide-suggestion", "assistant-navigation"]);
 
 /**
- * 正文里的参考图（image）：与参考资料一样压到正文收尾后再挂载。
+ * 正文里的参考图（image）与视频（video）：都按**位置**压到「前面的正文打完」再挂载。
  *
- * 图片事件往往紧跟在正文后面到达（见 tests/test.log：answer 分段 → image → source），
- * 但图片一旦挂载就会立刻撑高容器、并且自己还会异步加载完 —— 打字机还在一个字一个字
- * 吐正文时，图已经稳稳摆在下面了，观感就是「文字还在长、图先好了」。
- * 压到正文打完再挂载，顺序才是「正文 → 图片 → 参考资料 → 选项」。
+ * 图片 / 视频事件往往紧跟在正文后面到达（见 tests/test.log：answer 分段 → image → source），
+ * 但媒体块一旦挂载就会立刻撑高容器、并且自己还会异步加载完 —— 打字机还在一个字一个字
+ * 吐正文时，图 / 视频已经稳稳摆在下面了，观感就是「文字还在长、媒体先好了」。
+ * 压到它前面的正文打完再挂载，顺序才是「正文 → 图片 / 视频 → 后面正文 → 参考资料 → 选项」。
  */
-const MEDIA_BLOCK_TYPES = new Set(["image"]);
+const MEDIA_BLOCK_TYPES = new Set(["image", "video"]);
 
 /**
  * 参考资料（source）：正文打完后再接在正文下方。
@@ -271,17 +271,17 @@ function itemHasPendingText(item: any) {
 }
 
 /**
- * 图片块按**位置**放行：只要它前面的正文都打完了就挂载。
+ * 媒体块（图片 / 视频）按**位置**放行：只要它前面的正文都打完了就挂载。
  *
  * 之前图片和参考资料一样，被压到整轮收尾（!bodyPending）才出现。
  * 正文中间夹图时（见 tests/test.log：第一段正文 → image → 第二段正文 → source），
  * 第一段打完后图不出现、第二段接着打，直到全部打完图才一起冒出来，图文顺序就乱了。
  * 改为按位置判断后，顺序是「第一段打完 → 图片出现 → 第二段继续打」；
- * 多图多段各自独立（每张图只看它前面的正文）。
+ * 多图多段各自独立（每张图 / 每个视频只看它前面的正文）。
  *
- * 整轮收尾（!bodyPending）时无条件放行，兜住任何状态异常导致图片一直不出的情况。
+ * 整轮收尾（!bodyPending）时无条件放行，兜住任何状态异常导致媒体一直不出的情况。
  */
-function isImageReady(index: number) {
+function isMediaReady(index: number) {
   if (!bodyPending.value) return true;
   const items = renderItems.value;
   for (let i = 0; i < index; i += 1) {
@@ -292,11 +292,11 @@ function isImageReady(index: number) {
 
 /**
  * 延后块什么时候出现：
- * - 图片：前面的正文打完就出现（不等整轮收尾）；
+ * - 图片 / 视频：前面的正文打完就出现（不等整轮收尾）；
  * - 参考资料 / 选项类：仍等整轮正文收尾（它们本来就排在回答末尾）。
  */
 function isDeferredVisible(block: AiBlock, index: number) {
-  if (isMediaBlock(block)) return isImageReady(index);
+  if (isMediaBlock(block)) return isMediaReady(index);
   return !bodyPending.value;
 }
 
