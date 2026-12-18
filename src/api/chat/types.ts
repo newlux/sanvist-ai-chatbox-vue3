@@ -181,8 +181,14 @@ export interface AskSlotPayload extends Record<string, unknown> {
   selection: "single" | "multiple";
   /** 题型：text = 填一段文本（作业协同多步骤表单），choice = 勾选选项；缺省按 choice */
   input_type?: "text" | "choice";
-  /** 文本题的输入框占位文案 */
+  /** 输入框占位文案：文本题，或顶层 event=ask 的 data.input.placeholder */
   placeholder?: string;
+  /** 顶层 event=ask 下发的卡片：只有带 data.input 才展示输入框，不再走老协议的「其他输入」胶囊 */
+  ask_event?: boolean;
+  /** 顶层 event=ask 下发 data.input 时置 true：单选也要在气泡里展示输入框 */
+  has_input?: boolean;
+  /** 顶层 event=ask 的选项按 value 提交（label 只做展示），与路由槽位同一口径 */
+  submit_value?: boolean;
   /** 多步骤表单：整张卡的全部题目（解析层展开，页面入队时按顺序拆成多道题） */
   slots?: AskSlotPayload[];
   required?: boolean;
@@ -491,16 +497,20 @@ export interface MessageEndEvent {
 }
 
 /**
- * SANVIST 协议自定义事件：由 `<COMPONENT>` 指令解出来的「动作」而非「内容」，
+ * SANVIST 协议自定义事件：由顶层 SSE 事件（或历史 `<COMPONENT>` 指令）解出来的「动作」而非「内容」，
  * 不渲染卡片、只带一个目标值给上层执行。
  * - `assistant_scene`：直接切页目标（作业指导 / 任务协同），见 useChatSend 的 openAssistantScene；
  * - `language_switch`：语言切换指令（data.language = zh / en），见 useChatSend 的 applyLanguageSwitch；
  * - `color_switch`：外观切换指令（data.mode = dark / light），见 useChatSend 的 applyColorSwitch；
  * - `speech`：播报稿（`{"scene":"ask","type":"voice","data":{"text":"…"}}` 的 data.text），
  *   不落卡片也不进正文，只决定这一轮念什么（有播报稿时标签外的正文不参与播报）。
+ * - `voice_style`：选中后的音色值（顶层 event=voice_style 的 data.style），
+ *   不落卡片也不进正文，只把「已切换好」的音色落库并供后续 TTS 使用。
+ * - `qrcode`：二维码回答回执（顶层 event=qrcode），不落卡片也不进正文，
+ *   只作为「这一轮跳二维码页」的触发信号；文案 / 编码内容仍取 data 与 metadata。
  */
 export interface ProtocolEvent {
-  event: "assistant_scene" | "language_switch" | "color_switch" | "speech";
+  event: "assistant_scene" | "language_switch" | "color_switch" | "speech" | "voice_style" | "qrcode";
   conversationId?: Identifier;
   messageId?: Identifier;
   taskId?: Identifier;

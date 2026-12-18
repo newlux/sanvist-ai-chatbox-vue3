@@ -37,7 +37,7 @@ import { useIframeMinimize } from "@/hooks/useIframeMinimize";
 import { useReportAdjustmentActions } from "@/hooks/useReportAdjustmentActions";
 import { useReportInsights } from "@/hooks/useReportInsights";
 import { loadReportStyle, saveReportStyle } from "@/hooks/useReportStyle";
-import { loadReportVoice, resolveReportVoiceId } from "@/hooks/useReportVoice";
+import { loadReportVoice, resolveReportVoiceId, waitReportVoiceSynced } from "@/hooks/useReportVoice";
 import { useSafeArea } from "@/hooks/useSafeArea";
 import { provideChatScope, useChatStore, useSystemStore, useUserStore } from "@/stores";
 import { stripMarkdownTables } from "@/utils/ai-stream";
@@ -269,7 +269,7 @@ const { sendMessage, sendAskSlotSelection, beginAsrPlaceholder, discardAsrPlaceh
     // 答案里带追问卡 / 步骤卡 / 跳转确认时，按首页同款逻辑自动弹起对应弹层。
     openReportQaOverlays();
     // 答案回来了：用 TTS 把回答朗读出来，播报已经处于暂停态，无需再切。
-    playAnswerTts(text);
+    void playAnswerTts(text);
   },
   onReportAdjustment(action) {
     reportQaLoading.value = false;
@@ -395,14 +395,21 @@ function stopAnswerTts() {
   answerTtsPlaying.value = false;
 }
 
-function playAnswerTts(answer: string) {
+async function playAnswerTts(answer: string) {
   stopAnswerTts();
   const text = cleanAnswerText(answer);
   if (!text) return;
   const seq = ++answerTtsSeq;
   answerTtsStreamFinished = false;
   answerTtsPlaying.value = true;
-  // 音色现取本机记忆（可能刚被「<VOICE_STYLE style="…">」标签改过），没有再退回本轮听播参数；
+  /**
+   * 语音控制切音色时，voice_style 回执与确认文案可能同轮到达：
+   * 等音色落库落地再取参数，保证这条回答的 /speech/tts/v2/stream 就用新音色，
+   * 不会等到下一次提问才生效。
+   */
+  await waitReportVoiceSynced();
+  if (seq !== answerTtsSeq) return;
+  // 音色现取本机记忆（可能刚被 event=voice_style 改过），没有再退回本轮听播参数；
   // 都没取到就不带这个字段，由后端按默认音色合成。
   // 语种不再由端上指定（原先是 ASR 识别语言 → 界面语言），后端按文本自行判断。
   const voice = resolveReportVoiceId() || String(reportBroadcastParams.value?.voice || "").trim();

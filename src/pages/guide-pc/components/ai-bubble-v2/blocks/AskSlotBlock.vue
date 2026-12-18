@@ -85,10 +85,11 @@ const submitted = ref(false);
 
 const hasRemark = computed(() => Boolean(remark.value.trim()));
 const otherInputPlaceholder = computed(
-  () => String(props.payload.other_text || props.payload.other_placeholder || "").trim() || t("slot-other-input"),
+  () => String(props.payload.placeholder || props.payload.other_text || props.payload.other_placeholder || "").trim()
+    || t("slot-other-input"),
 );
 /**
- * 作业协同场景（解析层透传的 scene：task / test）：只允许在选项里作答，不给「其他输入」入口。
+ * 作业协同场景（解析层透传的 scene：task / test）：老协议只允许在选项里作答，不给「其他输入」入口。
  * 与底部抽屉（AiSlotDrawer 的 scene 判定）同一套口径，两边不会一个有一个没有。
  * 其它场景（ai问问 / 作业指导 / 老协议没带 scene）保持原行为。
  */
@@ -96,8 +97,18 @@ const isTaskScene = computed(() => {
   const scene = String(props.payload?.scene || "").trim().toLowerCase();
   return scene === "task" || scene === "test";
 });
-/** 内联卡的「其他输入」胶囊：只有多选才给，作业协同不给 */
-const showOtherInput = computed(() => isMultiple.value && !isTaskScene.value);
+/**
+ * 顶层 event=ask 下发 data.input 时，单独渲染一个整行输入框（见模板 .ask-slot__input-box）；
+ * 老协议的「其他输入」仍走选项里的胶囊展开，两者互斥避免重复。
+ */
+const isAskEvent = computed(() => Boolean(props.payload.ask_event));
+const hasInput = computed(() => Boolean(props.payload.has_input));
+/** 老协议的「其他输入」胶囊：顶层 event=ask 只认 data.input，不带 input 就完全不给输入入口 */
+const showOtherInput = computed(
+  () => !hasInput.value && !isAskEvent.value && isMultiple.value && !isTaskScene.value,
+);
+/** event=ask 输入框占位只取 data.input.placeholder，为空就不显示，不套老协议的兜底文案 */
+const askInputPlaceholder = computed(() => String(props.payload.placeholder || "").trim());
 
 onMounted(() => {
   // 非内联形态保持原行为：auto_open 时把 payload 抛给页面开抽屉
@@ -160,7 +171,7 @@ function submitRemark() {
         </text>
       </view>
 
-      <!-- 其他输入：与选项同一套胶囊，填完按键盘「发送」提交；作业协同场景不渲染（见 showOtherInput） -->
+      <!-- 老协议的多选「其他输入」：点胶囊展开，填完按键盘「发送」提交 -->
       <view
         v-if="showOtherInput"
         class="ask-slot__option ask-slot__option--remark"
@@ -188,6 +199,24 @@ function submitRemark() {
           {{ hasRemark ? remark : otherInputPlaceholder }}
         </text>
       </view>
+    </view>
+
+    <!-- 顶层 event=ask 的 input：整行独立输入框，确认即发送（与点选同一条 submit 链路） -->
+    <view
+      v-if="hasInput"
+      class="ask-slot__input-box"
+      :class="{ 'ask-slot__input-box--disabled': props.disabled || submitted }"
+    >
+      <textarea
+        v-model="remark"
+        class="ask-slot__input"
+        confirm-type="send"
+        :placeholder="askInputPlaceholder"
+        placeholder-class="ask-slot__input-placeholder"
+        :maxlength="200"
+        :auto-height="true"
+        @confirm="submitRemark"
+      />
     </view>
   </view>
 </template>
@@ -310,6 +339,37 @@ function submitRemark() {
   font-size: 28rpx;
 }
 
+/* 顶层 event=ask 的 input：必须整行独立宽度；塞进内容自适应的选项胶囊会塌成空框 */
+.ask-slot__input-box {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 76rpx;
+  padding: 16rpx 28rpx;
+  border: 1px solid #e6e6e6;
+  border-radius: 32rpx;
+  background: #ffffff;
+}
+
+.ask-slot__input {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 40rpx;
+  color: #0d0d0d;
+  font-size: 28rpx;
+  line-height: 40rpx;
+}
+
+.ask-slot__input-placeholder {
+  color: #8e8e8e;
+  font-size: 28rpx;
+}
+
+.ask-slot__input-box--disabled {
+  pointer-events: none;
+}
+
 /* ===== 深色：与身份选择胶囊（GuideSuggestionBlock）同一套材质 ===== */
 .ask-slot--dark {
   .ask-slot__title {
@@ -363,6 +423,19 @@ function submitRemark() {
   }
 
   .ask-slot__remark-placeholder {
+    color: rgba(255, 255, 255, 0.45);
+  }
+
+  .ask-slot__input-box {
+    border-color: rgba(255, 255, 255, 0.2);
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .ask-slot__input {
+    color: #e5e5e5;
+  }
+
+  .ask-slot__input-placeholder {
     color: rgba(255, 255, 255, 0.45);
   }
 }

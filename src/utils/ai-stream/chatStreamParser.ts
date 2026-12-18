@@ -51,6 +51,16 @@ export interface StreamBlockUpdate {
    * 有值时这一轮只播它，标签外的正文不参与播报。
    */
   speechText?: string;
+  /**
+   * 本轮流中下发的「已切换好」音色值（voice_style 事件的 data.style）：
+   * 不落 block、不占位，由 useChatSend 落存储并供后续 TTS 使用。
+   */
+  voiceStyle?: string;
+  /**
+   * 本轮下发的二维码回执（qrcode 事件）：不落 block，只把触发信号带进快照，
+   * 由 useChatSend 走既有的跳二维码页逻辑。text = 气泡文案，content = 二维码编码内容。
+   */
+  qrcode?: { text?: string; content?: string };
   processSubtitle?: string | null;
   processStatus?: {
     phase: "thinking" | "succeeded" | "failed" | "stopped";
@@ -554,7 +564,7 @@ function reduceEventToBlocks(
     }
     case "color_switch": {
       /**
-       * 外观切换指令（`{"scene":"ask","type":"color_switch","data":{"mode":"dark"}}`）：
+       * 外观切换指令（顶层 `event=color_switch` 的 `data.mode = dark / light`）：
        * 与 language_switch 同一类「动作」，不落 block、不占位，只把目标外观带进快照。
        * 只认 dark / light，其它值（含 system）直接忽略，不当成一次切换。
        */
@@ -577,6 +587,31 @@ function reduceEventToBlocks(
         ...base,
         speechText,
         receivedContent: true,
+      };
+    }
+    case "voice_style": {
+      /**
+       * 音色切换回执（顶层 event=voice_style 的 data.style）：与语言 / 外观切换同一类「动作」，
+       * 不落 block、不进正文，只把值带进快照，由 useChatSend 落库并供 TTS 使用。
+       */
+      const style = String(event.data?.style || "").trim();
+      if (!style) return base;
+      return {
+        ...base,
+        voiceStyle: style,
+      };
+    }
+    case "qrcode": {
+      /**
+       * 二维码回执（顶层 event=qrcode）：与播报稿 / 音色回执同一类「动作」，不落 block、不进正文，
+       * 只把信号带进快照，由 useChatSend 触发原来靠 <QRCODE> 标签判断的跳页逻辑。
+       */
+      return {
+        ...base,
+        qrcode: {
+          text: String(event.data?.text || "").trim(),
+          content: String(event.data?.content || "").trim(),
+        },
       };
     }
     case "image": {

@@ -102,6 +102,7 @@ function resolveQrcodeTurn(
   blocks: ReturnType<typeof buildInitialBlocks>,
   metadata?: QrcodeMetadata,
   ended = false,
+  signal?: { text?: string; content?: string },
 ) {
   const flag = metadata?.qrcode;
   const content = (typeof flag === "string" ? flag : String(metadata?.qrcode_content ?? "")).trim();
@@ -109,6 +110,19 @@ function resolveQrcodeTurn(
   const answerText = collectAnswerText(blocks).trim() || String(metadata?.outputs_answer ?? "").trim();
   // 失败 / 中断轮的正文不带占位语义，只有正常结束才跳转
   const stopped = metadata?.status === "stopped" || metadata?.status === "failed";
+  /**
+   * 顶层 event=qrcode 回执：作为权威触发信号，走原来 <QRCODE> 标签判断的同一套跳页 / 气泡逻辑。
+   * text 是给用户看的气泡文案（有则替换正文、无则按老写法收掉气泡），content 是二维码编码内容。
+   */
+  if (signal) {
+    const eventText = String(signal.text || "").trim();
+    return {
+      matched: true,
+      text: eventText,
+      tagged: Boolean(eventText),
+      content: String(signal.content || "").trim() || content,
+    };
+  }
   const tagged = parseQrcodeTaggedAnswer(answerText);
   const isPlaceholder = ended && !stopped && isQrcodePlaceholder(answerText);
   // 标签写法：等闭合标签到齐（或整轮结束）再跳，流式早期不跳，免得气泡还没拿到正文就开页
@@ -474,6 +488,10 @@ export function useChatSend(scope?: string, handlers?: {
       processSubtitle?: string | null;
       /** 本轮播报稿（COMPONENT type=voice 的 data.text），有值时只播它 */
       speechText?: string;
+      /** 本轮下发的已切换音色值（voice_style 的 data.style）：直接落存储、供 TTS 使用 */
+      voiceStyle?: string;
+      /** 本轮下发的二维码回执（qrcode 事件）：触发跳二维码页 */
+      qrcode?: { text?: string; content?: string };
       /** 本轮语言切换指令（language_switch 的 data.language） */
       languageSwitch?: string;
       /** 本轮外观切换指令（color_switch 的 data.mode）：dark / light */
@@ -605,6 +623,11 @@ export function useChatSend(scope?: string, handlers?: {
     let receivedContent = false;
     /** 当前请求里已通知过 onAiAnswerDelta 的答案文本长度，用于计算增量。 */
     let lastSeenAnswerLength = 0;
+    /**
+     * 还没交给听播的播报稿增量：语音控制切音色时，voice_style 可能比播报稿晚几帧到，
+     * 先按住播报稿，等音色回执或本轮结束再放行，保证第一条 TTS 就用切换后的音色。
+     */
+    let pendingSpeechDelta = "";
     /** 是否已发过 ended: true 的收尾通知，避免重入。 */
     let answerDeltaEnded = false;
     /** PODCAST：聚合流式答案正文，流结束后按汇报交互协议派发。 */
@@ -651,7 +674,8 @@ export function useChatSend(scope?: string, handlers?: {
     }
 
     /**
-     * 语言切换指令：`<COMPONENT>{"scene":"ask","type":"language_switch","data":{"language":"en"}}</COMPONENT>`。
+     * 语言切换指令：顶层 `event=language_switch` 的 `data.language = zh / en`。
+     * 老 `<COMPONENT type="language_switch">` 标签不再参与判断，仅被协议层吞掉不泄漏源码。
      *
      * 与设置弹层「语言」分段同一套写入口径，所以走 `settingsStore.setLanguage`：
      * - `systemStore.setLanguage` 切 i18n 全局 locale（界面文案立即变英文 / 中文），
@@ -671,7 +695,8 @@ export function useChatSend(scope?: string, handlers?: {
     }
 
     /**
-     * 外观切换指令：`<COMPONENT>{"scene":"ask","type":"color_switch","data":{"mode":"dark"}}</COMPONENT>`。
+     * 外观切换指令：顶层 `event=color_switch` 的 `data.mode = dark / light`。
+     * 老 `<COMPONENT type="color_switch">` 标签不再参与判断，仅被协议层吞掉不泄漏源码。
      *
      * 与设置弹层「外观」分段同一套写入口径，走 `settingsStore.setAppearance`：
      * - `systemStore.setAppearance` 立即切深浅色，整页主题跟着变；
@@ -698,6 +723,14 @@ export function useChatSend(scope?: string, handlers?: {
         answerDeltaEnded = true;
       }
       handlers.onAiAnswerDelta({ aiMsgId, delta, ended });
+    }
+
+    /** 音色落地后放行按住的播报稿；此时 TTS 请求取到的就是新音色。 */
+    function flushPendingSpeech() {
+      const delta = pendingSpeechDelta;
+      if (!delta) return;
+      pendingSpeechDelta = "";
+      notifyAnswerDelta(delta, false);
     }
 
     /**
@@ -794,6 +827,11 @@ export function useChatSend(scope?: string, handlers?: {
       await consumeChatStream({
         source: stream(createChatRequest(content, files, extraInputs), { idleTimeoutMs: 60_000 }),
         isStale: () => requestSeq !== chatStore.activeRequestSeq,
+        // voice_style 一到达就落库并放行按住的播报稿，确认 TTS 才用新音色。
+        onVoiceStyle: (style) => {
+          applyVoiceStyle(style);
+          flushPendingSpeech();
+        },
         onSnapshot: (snapshot) => {
           receivedContent = snapshot.receivedContent;
           /**
@@ -836,7 +874,7 @@ export function useChatSend(scope?: string, handlers?: {
           }
           // 二维码回答：老写法「整段 == QRCODE」不出气泡直接跳；新写法 <QRCODE>正文</QRCODE>
           // 保留气泡并展示尖括号里的正文，两种写法都会跳到二维码页。
-          const qrcodeTurn = resolveQrcodeTurn(emergencyBlocks, turnMetadata, snapshot.ended);
+          const qrcodeTurn = resolveQrcodeTurn(emergencyBlocks, turnMetadata, snapshot.ended, snapshot.qrcode);
           // 标签源码不落到气泡里：先把 answer 正文换成标签正文再写入消息
           let displayBlocks = qrcodeTurn.tagged
             ? withAnswerText(emergencyBlocks, qrcodeTurn.text)
@@ -868,31 +906,27 @@ export function useChatSend(scope?: string, handlers?: {
           if (reportTurn.tagged) displayBlocks = withAnswerText(displayBlocks, reportTurn.text);
 
           /**
-           * 音色切换标签 `<VOICE_STYLE style="…">正文</VOICE_STYLE>`：
-           * 正文留在气泡里，style 属性里的音色值按听播音色的同一份存储写进去
-           * （saveReportVoiceByStyle），再 `PUT /settings { voiceCode }` 落到服务端。
-           * 开标签到齐即落库，不等闭合标签；标签源码不进气泡，也不会被流式听播念出来
-           * （下面的听播增量取的就是 displaySnapshot 里剥完标签的正文）。
+           * 音色切换回执：新版由顶层 `event=voice_style` 的 `data.style` 直接给出「已经切换好」的音色值，
+           * 不再从正文的 `<VOICE_STYLE style="…">` 标签判断。值走 applyVoiceStyle：本机存储 +
+           * `PUT /settings { voiceCode }` 两处都写，下一句 TTS 直接取 settingsStore.voiceCode —— 播报与落库同一个值。
            *
-           * 解析必须用**未剥离**的 snapshot.blocks：上面的 <EMERGENCY> / <QRCODE> / <OWNER> /
-           * <WORK_REPORT> 任一命中都会调 withAnswerText 把正文里的协议标签源码一起剥掉，
-           * 在 displayBlocks 上再解析，同一轮里既有身份切换又有音色切换时就永远取不到 style ——
-           * 本机存储不写、`PUT /settings` 也不发。outputs.answer 里的标签同样兜住。
+           * 老会话正文里可能仍残留 `<VOICE_STYLE>` 标签源码，继续从展示文本里剥掉（不进气泡、不被听播念出），
+           * 但这部分不再参与音色判定。
            */
           const voiceStyleTurn = resolveVoiceStyleTurn(snapshot.blocks);
           if (voiceStyleTurn.tagged) displayBlocks = withAnswerText(displayBlocks, voiceStyleTurn.text);
-          const voiceStyleCode = voiceStyleTurn.style || outputsVoiceParsed.style;
-          if (voiceStyleCode) applyVoiceStyle(voiceStyleCode);
+          if (snapshot.voiceStyle) applyVoiceStyle(snapshot.voiceStyle);
+          if (appliedVoiceStyle) flushPendingSpeech();
 
           /**
-           * 语言切换指令 `<COMPONENT type="language_switch" data.language=en|zh>`：
-           * 切界面语言 + 落 `/settings`（与设置弹层同一个入口），整段 JSON 不进气泡。
+           * 语言切换指令（顶层 event=language_switch 的 data.language）：
+           * 切界面语言 + 落 `/settings`（与设置弹层同一个入口），不再由标签判断。
            */
           if (snapshot.languageSwitch) applyLanguageSwitch(snapshot.languageSwitch);
 
           /**
-           * 外观切换指令 `<COMPONENT type="color_switch" data.mode=dark|light>`：
-           * 切深浅色 + 落 `/settings`（同设置弹层「外观」），整段 JSON 不进气泡。
+           * 外观切换指令（顶层 event=color_switch 的 data.mode）：
+           * 切深浅色 + 落 `/settings`（同设置弹层「外观」），不再由标签判断。
            */
           if (snapshot.colorSwitch) applyColorSwitch(snapshot.colorSwitch);
 
@@ -989,10 +1023,16 @@ export function useChatSend(scope?: string, handlers?: {
             // <QRCODE>…</QRCODE> 这一轮同样不进听播（要跳二维码页），整段按住。
             const placeholderPrefix = qrcodeTurn.tagged || isQrcodePlaceholderPrefix(speechContent);
             if (speechContent && !placeholderPrefix && speechContent.length > lastSeenAnswerLength) {
-              notifyAnswerDelta(speechContent.slice(lastSeenAnswerLength), false);
+              const delta = speechContent.slice(lastSeenAnswerLength);
               lastSeenAnswerLength = speechContent.length;
+              // voice_style 可能晚于播报稿几帧到：先按住，等音色落库或本轮结束再送 TTS。
+              if (appliedVoiceStyle) notifyAnswerDelta(delta, false);
+              else pendingSpeechDelta += delta;
             }
-            if (snapshot.ended && lastSeenAnswerLength > 0) notifyAnswerDelta("", true);
+            if (snapshot.ended) {
+              flushPendingSpeech();
+              if (lastSeenAnswerLength > 0) notifyAnswerDelta("", true);
+            }
           }
         },
       });
@@ -1016,7 +1056,10 @@ export function useChatSend(scope?: string, handlers?: {
       }
     } finally {
       // 当前轮次异常时补一次 ended；已被替换的轮次由取消操作收尾。
-      if (lastSeenAnswerLength > 0 && !qrcodeHandled) notifyAnswerDelta("", true);
+      if (lastSeenAnswerLength > 0 && !qrcodeHandled) {
+        flushPendingSpeech();
+        notifyAnswerDelta("", true);
+      }
       // 本轮听播问答收尾（含异常 / 取消）：播报页据此关掉「正在理解」或退回异常列表。
       if (usesReportAnswerOutlet && requestSeq === chatStore.activeRequestSeq) {
         handlers?.onReportBlockingComplete?.();

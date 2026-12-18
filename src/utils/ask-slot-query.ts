@@ -10,7 +10,9 @@ export function buildAskSlotQuery(payload: AskSlotSubmitPayload) {
   }
 
   // 通用路由的 value 是完整指令；业务槽位的 value 可能是编码，继续使用 label。
-  const isRouteSlot = ["role_selection", "voice_style", "assistant_selection"].includes(payload.slot.slot_name);
+  // 顶层 event=ask 明确要求「label 展示、value 提交」，由解析层置 submit_value 走同一口径。
+  const isRouteSlot = Boolean(payload.slot.submit_value)
+    || ["role_selection", "voice_style", "assistant_selection"].includes(payload.slot.slot_name);
   const selectedLabels = payload.selectedOptions
     .map(option => String(isRouteSlot ? option.value || option.label : option.label || option.value).trim())
     .filter(Boolean);

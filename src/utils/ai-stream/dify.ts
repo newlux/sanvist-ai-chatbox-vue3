@@ -1,4 +1,4 @@
-import type { AskSlotOption, AskSlotPayload, ChatResponseMode, ChatStreamEvent, Identifier, SendChatMessageParams } from "@/api/chat/types";
+import type { AskSlotOption, AskSlotPayload, ChatResponseMode, ChatStreamEvent, Identifier, ProtocolEvent, SendChatMessageParams } from "@/api/chat/types";
 import { createLogger } from "@/utils/logger";
 import { parseReportStyleTag } from "./report-style-tag";
 import { parseWorkReportTag } from "./work-report-tag";
@@ -75,6 +75,37 @@ function parseAskSlotPayload(value: Record<string, unknown>): AskSlotPayload | n
   if (!slotName || !selection) return null;
   if (!options.length && value.input_type !== "text") return null;
   return { ...value, slot_name: slotName, original_query: originalQuery, selection, options };
+}
+
+/**
+ * 顶层 event=ask：新版 /chat-messages 把追问卡直接放在事件的 data 里，不再塞进 answer 的
+ * `<COMPONENT type="slot">` 标签。归一成 ask_slot 后，展示 / 点选提交 / 输入框提交
+ * 全部复用既有链路，气泡不用改结构。
+ * - data.options[]：label 展示、value 提交（submit_value 让提交侧按 value 取值）；
+ * - data.selectionMode：single 为单选，multiple 为多选（兼容老字段 selection）；
+ * - data.input：有这个对象就额外给一个输入框，占位取它自己的 placeholder
+ *   （也兼容 input 直接是占位文案字符串）；没有 input 就不展示任何输入入口。
+ * 没有 options 时不产出卡片，避免出现空选择框。
+ */
+function parseTopLevelAsk(value: Record<string, unknown>) {
+  const detail = asRecord(value.data);
+  if (!detail || !Array.isArray(detail.options) || detail.options.length === 0) return null;
+  const inputRaw = detail.input;
+  const input = asRecord(inputRaw);
+  const mode = String(detail.selectionMode ?? detail.selection_mode ?? detail.selection ?? "single").toLowerCase();
+  return parseAskSlotPayload({
+    ...detail,
+    slot_name: String(detail.slot_name || "ask").trim(),
+    selection: mode === "multiple" || mode === "multi" ? "multiple" : "single",
+    title: String(detail.title || detail.question || "").trim(),
+    // label 只做展示，提交侧按 value 取值；与路由槽位（voice_style 等）同一口径
+    submit_value: true,
+    // 标记来自顶层 ask：没有 input 时不给老协议的「其他输入」胶囊
+    ask_event: true,
+    // data.input 存在即展示输入框，不再限定多选
+    has_input: input != null || typeof inputRaw === "string",
+    placeholder: String(input?.placeholder ?? (typeof inputRaw === "string" ? inputRaw : "") ?? "").trim(),
+  });
 }
 
 function getReferences(payload: Record<string, unknown>) {
@@ -562,28 +593,14 @@ function parseAskStreamEvent(value: Record<string, unknown> | null) {
    * 先于 parseAskBlock 判定，避免被 navigation 白名单当未知卡片丢掉。
    */
   const directData = asRecord(value?.data) || {};
-  const componentType = String(value?.type || "").toLowerCase();
   /**
-   * 语言切换指令（`<COMPONENT>{"scene":"ask","type":"language_switch","data":{"language":"en"}}`）：
-   * 不落卡片、不进正文，只把目标语言带进快照，由 useChatSend 去切界面语言并落 `/settings`。
-   * 先于 parseAskBlock 判定，避免被当未知类型丢掉后整段 JSON 留在气泡里。
+   * 老 `<COMPONENT type="language_switch">` 标签不再作为中英文切换依据。
+   * 走到这里仍返回 null：上层会 `continue` 吞掉标签源码，不会把 JSON 漏进气泡或 TTS。
    */
-  if (componentType === "language_switch") {
-    const language = String(directData.language || "").trim().toLowerCase();
-    if (!language) return null;
-    return { event: "language_switch" as const, data: { language } };
-  }
   /**
-   * 外观切换指令（`<COMPONENT>{"scene":"ask","type":"color_switch","data":{"mode":"dark"}}</COMPONENT>`）：
-   * 只切界面外观，不落卡片、不进正文（同 language_switch），由 useChatSend 切深浅色并落 `/settings`。
-   * `mode` 只认 dark / light（大小写不敏感）；`system` 或其它值一律忽略 ——
-   * 「跟随系统」由设置弹层负责，不由对话指令驱动。
+   * 老 `<COMPONENT type="color_switch">` 标签不再作为深浅色切换依据。
+   * 走到这里仍返回 null：上层会 `continue` 吞掉标签源码，不会把 JSON 漏进气泡或 TTS。
    */
-  if (componentType === "color_switch") {
-    const mode = String(directData.mode || "").trim().toLowerCase();
-    if (mode !== "dark" && mode !== "light") return null;
-    return { event: "color_switch" as const, data: { mode } };
-  }
   const directTarget = String(directData.target || "").trim();
   if (String(value?.type || "").toLowerCase() === "navigation" && ASSISTANT_SCENE_TARGETS.has(directTarget)) {
     return { event: "assistant_scene" as const, data: { target: directTarget } };
@@ -827,6 +844,26 @@ export function createDifyEventNormalizer() {
   let receivedAnswer = false;
   let receivedTips = false;
   const receivedVoiceTexts = new Set<string>();
+  /**
+   * 播报稿统一出口：新版 /chat-messages 的顶层 `event=voice`（data.text）与老的
+   * `<COMPONENT type=voice>` 标签都走这里，按文本去重，避免同一段被两种来源拼两遍。
+   * 产出 speech 事件后，下游 speechText → 流式听播 / 气泡播音按钮 / 顶部播音开关
+   * 三条链路都不用改，仍共用同一份 speechText。
+   */
+  function emitSpeech(
+    text: unknown,
+    refs: { conversationId?: Identifier; messageId?: Identifier; taskId?: Identifier },
+    scene?: string,
+  ): ProtocolEvent | null {
+    const clean = String(text || "").trim();
+    if (!clean || receivedVoiceTexts.has(clean)) return null;
+    receivedVoiceTexts.add(clean);
+    return {
+      event: "speech",
+      ...refs,
+      data: { text: clean, type: "voice", ...(scene !== undefined ? { scene } : {}) },
+    };
+  }
   /** Chatflow 通常先发 message_end，后发 workflow_finished；先暂存，等待后者提供总耗时。 */
   let pendingMessageEnd: {
     conversationId: Identifier;
@@ -961,9 +998,7 @@ export function createDifyEventNormalizer() {
       const raw = buffer.slice(openMarker.length, end);
       buffer = buffer.slice(end + closeMarker.length);
       if (tag === "TIPS") {
-        const text = raw.trim();
-        receivedTips ||= Boolean(text);
-        if (!receivedAnswer && !skipAnswers && text) events.push({ event: "tips", ...references, text });
+        // 老 <TIPS> 标签不再作为提示依据：只吞掉源码，避免漏进气泡或播报；提示统一走顶层 event=tips。
         continue;
       }
       try {
@@ -973,15 +1008,17 @@ export function createDifyEventNormalizer() {
           const voiceScene = String(parsed?.scene || (tag === "GUIDE" ? "guide" : "")).toLowerCase();
           const text = String(asRecord(parsed?.data)?.text || "").trim();
           receivedSanvistEvent = true;
-          if (text && !receivedVoiceTexts.has(text)) {
-            receivedVoiceTexts.add(text);
-            events.push({ event: "speech", ...references, data: { text, type: "voice", scene: voiceScene } });
+          // 老数据兼容：标签里的 voice 仍可产出播报稿。新接口以顶层 event=voice 为准，
+          // emitSpeech 按文本去重，避免同一段既走标签又走顶层事件时被拼两遍。
+          const speech = emitSpeech(text, references, voiceScene);
+          if (speech) events.push(speech);
+          if (speech && voiceScene === "guide") {
             /**
              * guide 场景再落一个 voice 块：老师傅（非分步骤）模式下显示在回答内容顶部
              * 并参与播报 —— collectAnswerText 把导语拼在正文前，渲染时正文里重复的导语会被剔掉；
              * 新手模式由消费侧按 operator_role 过滤。
              */
-            if (voiceScene === "guide") appendGuideEvent({ type: "voice", payload: { text } });
+            appendGuideEvent({ type: "voice", payload: { text } });
           }
           continue;
         }
@@ -1082,8 +1119,130 @@ export function createDifyEventNormalizer() {
     }
     if (event === "error") return new Error(String(data.message || data.code || "Dify 对话请求失败"));
 
+    /**
+     * 临时提示：新版 /chat-messages 用顶层 `event=tips` 下发，`data.text` 是提示文案。
+     * 展示 / 正式正文到达后清除的逻辑仍走既有 TipsEvent 链路，这里只取文本并记账。
+     * 放在会话引用校验之前：提示事件可能单独下发、不带 conversation_id / message_id。
+     */
+    if (event === "tips") {
+      const text = String(asRecord(data.data)?.text || data.text || "").trim();
+      receivedTips ||= Boolean(text);
+      return text ? { event: "tips", ...getReferences(data), text } : null;
+    }
+
+    /**
+     * 语音播报稿：新版 /chat-messages 把要念的文本放在顶层 `event=voice` 的 `data.text` 里，
+     * 不再塞进 answer 的 `<COMPONENT type=voice>` 标签。它不落气泡、不进正文，只决定这一轮念什么。
+     * 放在 conversation_id / message_id 校验之前：播报事件可能单独下发、不带会话引用。
+     */
+    if (event === "voice") {
+      return emitSpeech(String(asRecord(data.data)?.text || ""), getReferences(data));
+    }
+
+    /**
+     * 音色切换回执：新版 /chat-messages 用顶层 `event=voice_style` 下发，
+     * `data.style` 就是用户选中后「已经切换好」的音色值。它不落气泡、不进正文，
+     * 只把值带上快照，由消费侧落本机存储 + `PUT /settings`，后续 TTS 直接取它。
+     * 之前是从正文的 `<VOICE_STYLE style="…">` 标签判断的，现在改走这个事件。
+     * 放在 conversation_id / message_id 校验之前：回执可能单独下发、不带会话引用。
+     */
+    if (event === "voice_style") {
+      const style = String(asRecord(data.data)?.style || "").trim();
+      if (!style) return null;
+      return { event: "voice_style", ...getReferences(data), data: { style } };
+    }
+
+    /**
+     * 语言切换指令：新版 /chat-messages 用顶层 `event=language_switch` 下发，
+     * `data.language` 是 zh / en（大小写不敏感）。不落卡片、不进正文，只把目标语言带进快照；
+     * 消费侧沿用原有 applyLanguageSwitch → settingsStore.setLanguage 逻辑：
+     * zh → zh_CN、en → en_US，同时切 i18n / header 并落 `/settings`，未知值仍直接忽略。
+     * 放在会话引用校验之前：回执可能单独下发、不带 conversation_id / message_id。
+     */
+    if (event === "language_switch") {
+      const language = String(asRecord(data.data)?.language || "").trim().toLowerCase();
+      if (!language) return null;
+      return { event: "language_switch", ...getReferences(data), data: { language } };
+    }
+
+    /**
+     * 外观切换指令：新版 /chat-messages 用顶层 `event=color_switch` 下发，
+     * `data.mode` 是 dark / light（大小写不敏感）。只认这两个值，`system` 及其它值忽略 ——
+     * 「跟随系统」仍由设置弹层负责，不由对话指令驱动。
+     * 不落气泡、不进正文，只把 mode 带进快照；消费侧沿用原有 applyColorSwitch →
+     * settingsStore.setAppearance 逻辑切深浅色并落 `/settings`。
+     * 放在会话引用校验之前：回执可能单独下发、不带 conversation_id / message_id。
+     */
+    if (event === "color_switch") {
+      const mode = String(asRecord(data.data)?.mode || "").trim().toLowerCase();
+      if (mode !== "dark" && mode !== "light") return null;
+      return { event: "color_switch", ...getReferences(data), data: { mode } };
+    }
+
+    /**
+     * 二维码回答回执：新版 /chat-messages 用顶层 `event=qrcode` 直接下发，
+     * 触发原来靠正文 `<QRCODE>正文</QRCODE>` 标签判断的跳转逻辑。`data.text` 是气泡文案
+     * （为空则按老写法收掉气泡），`data.content` 是二维码编码内容（兼容 qrcode_content / qrcode 字符串）。
+     * 它不落气泡、不进正文，只把信号带进快照；放在会话引用校验之前，回执可能单独下发。
+     */
+    if (event === "qrcode") {
+      const detail = asRecord(data.data) || {};
+      const text = String(detail.text || "").trim();
+      const content = String(
+        detail.content || detail.qrcode_content || (typeof detail.qrcode === "string" ? detail.qrcode : ""),
+      ).trim();
+      return { event: "qrcode", ...getReferences(data), data: { text, content } };
+    }
+
     const { conversationId, messageId, taskId } = getReferences(data);
     if (conversationId == null || messageId == null) return null;
+
+    /**
+     * 选择槽位：新版 /chat-messages 用顶层 `event=slot` 直接下发选择框，
+     * `data.slot_name` 为 voice_style / response_language 时取 `data.options`
+     * （label 给人看、value 作为值）渲染成气泡内联选择框。之前是从 answer 正文的
+     * `<COMPONENT type="slot">` 标签里判断的，现在改走这个事件；映射到 ask_slot 后，
+     * 展示 / 点选提交全部复用既有链路，气泡与抽屉都不用改。
+     * `selection === "single"` 为单选，multiple 为多选，缺省按单选。
+     */
+    if (event === "slot") {
+      const detail = asRecord(data.data) || {};
+      const slotName = String(detail.slot_name || "").trim();
+      if (slotName !== "voice_style" && slotName !== "response_language") return null;
+      const mode = String(detail.selectionMode ?? detail.selection ?? "single").toLowerCase();
+      const slot = parseAskSlotPayload({
+        ...detail,
+        selection: mode === "multiple" ? "multiple" : "single",
+        // 回答语言按 value 提交，label 只做展示；它是顶层事件，不给老协议的「其他输入」胶囊
+        ...(slotName === "response_language" ? { submit_value: true, ask_event: true } : {}),
+      });
+      if (!slot) return null;
+      return {
+        event: "ask_slot",
+        conversationId,
+        messageId,
+        taskId,
+        data: slot,
+      };
+    }
+
+    /**
+     * 追问选择卡：新版 /chat-messages 用顶层 `event=ask` 直接下发，
+     * `data.options`（label 展示 / value 提交）与可选 `data.input.placeholder`（输入框占位）
+     * 归一成 ask_slot 后复用气泡内联选择器与 sendAskSlotSelection 链路。
+     * 与上面的 `slot`（音色专用）并列，同样需要会话引用把卡片挂到当前消息。
+     */
+    if (event === "ask") {
+      const slot = parseTopLevelAsk(data);
+      if (!slot) return null;
+      return {
+        event: "ask_slot",
+        conversationId,
+        messageId,
+        taskId,
+        data: slot,
+      };
+    }
 
     // 将 Dify 工作流节点事件折叠为回答卡片标题状态；不渲染节点详情，避免干扰最终回答。
     if (event === "workflow_started") {
@@ -1167,7 +1326,7 @@ export function createDifyEventNormalizer() {
         if (parseOutputsAnswer) {
           protocolBuffer = "";
           wrappedAnswerBuffer = "";
-          // voice 导语在流式阶段已收到过（receivedVoiceTexts 记账），重放时若仍去重，
+          // voice 播报稿在流式阶段已收到过（顶层 event=voice 与标签语音都记在 receivedVoiceTexts），重放时若仍去重，
           // 重放事件序列里就没有 voice —— answer_layout 整体重建会替换掉流式阶段建的
           // voice 块，重建序列又不含导语，老师傅导语就只剩播报、不显示。
           // 重放是权威完整快照，先清掉去重记账让导语重新发出（speech 事件重设同值无害）。

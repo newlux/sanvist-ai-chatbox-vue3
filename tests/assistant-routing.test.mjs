@@ -57,12 +57,112 @@ test('普通业务槽位仍提交可读 label，多步骤表单保持原协议',
   assert.equal(buildAskSlotQuery({ slot: { slot_name: 'time' }, selectedOptions: [{ label: '昨天', value: 'yesterday' }] }), '昨天');
   assert.equal(buildAskSlotQuery({ answers: [{ question: '设备', answer: '泵车' }] }), 'Q1: 设备，A1: 泵车');
 });
+test('顶层 event=slot 的 response_language 按 selection 单多选，label 展示 value 提交', () => {
+  const normalize = createDifyEventNormalizer();
+  const option = { label: '中文', value: 'zh_CN' };
+  const single = normalize({
+    event: 'slot',
+    conversation_id: 'session-1',
+    message_id: 'message-1',
+    data: { slot_name: 'response_language', selection: 'single', options: [option] },
+  });
+  assert.equal(single.event, 'ask_slot');
+  assert.equal(single.data.slot_name, 'response_language');
+  assert.equal(single.data.selection, 'single');
+  assert.deepEqual(single.data.options, [option]);
+  assert.equal(buildAskSlotQuery({ slot: single.data, selectedOptions: [option] }), 'zh_CN');
+  const multiple = normalize({
+    event: 'slot',
+    conversation_id: 's',
+    message_id: 'm',
+    data: { slot_name: 'response_language', selection: 'multiple', options: [option] },
+  });
+  assert.equal(multiple.data.selection, 'multiple');
+  assert.equal(normalize({
+    event: 'slot',
+    conversation_id: 's',
+    message_id: 'm',
+    data: { slot_name: 'other', options: [option] },
+  }), null);
+});
+test('顶层 event=ask 的 label 展示、value 提交，input 占位与选项一起落在 ask_slot', () => {
+  const normalize = createDifyEventNormalizer();
+  const option = { label: '显示文案', value: 'submit_me' };
+  const event = normalize({
+    event: 'ask',
+    conversation_id: 'session-1',
+    message_id: 'message-1',
+    data: {
+      title: '请选择处理方式',
+      selectionMode: 'single',
+      options: [option],
+      input: { placeholder: '或输入自定义处理方式' },
+    },
+  });
+  assert.equal(event.event, 'ask_slot');
+  assert.equal(event.conversationId, 'session-1');
+  assert.equal(event.data.slot_name, 'ask');
+  assert.equal(event.data.selection, 'single');
+  assert.equal(event.data.title, '请选择处理方式');
+  assert.equal(event.data.has_input, true);
+  assert.equal(event.data.placeholder, '或输入自定义处理方式');
+  assert.deepEqual(event.data.options, [option]);
+  // 选中项提交 value，而不是展示用的 label
+  assert.equal(buildAskSlotQuery({ slot: event.data, selectedOptions: [option] }), 'submit_me');
+  // 输入框确认走同一条 submit 链路：无选中项时只发 remark 文本
+  assert.equal(buildAskSlotQuery({ slot: event.data, selectedOptions: [], remark: '自定义处理方式' }), '自定义处理方式');
+  const snapshot = applyEventToBlocks([], event);
+  assert.equal(snapshot.blocks.length, 1);
+  assert.equal(snapshot.blocks[0].type, 'ask-slot');
+  assert.equal(snapshot.blocks[0].payload.placeholder, '或输入自定义处理方式');
+  assert.equal(snapshot.blocks[0].payload.has_input, true);
+});
+test('顶层 event=ask 按 selectionMode 判定单多选，input 也接受占位字符串', () => {
+  const normalize = createDifyEventNormalizer();
+  const data = { options: [{ label: '选项', value: 'value' }] };
+  const single = normalize({
+    event: 'ask', conversation_id: 's', message_id: 'm',
+    data: { ...data, selectionMode: 'single', input: { placeholder: '填写编号为 17 位' } },
+  });
+  assert.equal(single.data.selection, 'single');
+  assert.equal(single.data.has_input, true);
+  assert.equal(single.data.placeholder, '填写编号为 17 位');
+  const multiple = normalize({
+    event: 'ask', conversation_id: 's', message_id: 'm',
+    data: { ...data, selectionMode: 'multiple', input: '直接输入编号' },
+  });
+  assert.equal(multiple.data.selection, 'multiple');
+  assert.equal(multiple.data.has_input, true);
+  assert.equal(multiple.data.placeholder, '直接输入编号');
+});
+test('顶层 event=ask 没有 input 时不带任何输入入口标记', () => {
+  const normalize = createDifyEventNormalizer();
+  const event = normalize({
+    event: 'ask',
+    conversation_id: 's',
+    message_id: 'm',
+    data: { selectionMode: 'multiple', options: [{ label: '选项', value: 'value' }] },
+  });
+  assert.equal(event.event, 'ask_slot');
+  assert.equal(event.data.ask_event, true);
+  assert.equal(event.data.has_input, false);
+  assert.equal(event.data.placeholder, '');
+});
+test('顶层 event=ask 无 options 时不产出空选择框', () => {
+  const normalize = createDifyEventNormalizer();
+  assert.equal(normalize({ event: 'ask', conversation_id: 's', message_id: 'm', data: { input: { placeholder: 'x' } } }), null);
+});
 for (const language of ['zh', 'en']) {
   test(`语言指令 ${language} 不产生空卡片`, () => {
-    const event = parse({ scene: 'ask', type: 'language_switch', data: { language } }).find(item => item.event === 'language_switch');
+    const normalize = createDifyEventNormalizer();
+    const event = normalize({ event: 'language_switch', data: { language } });
+    assert.equal(event.event, 'language_switch');
     const snapshot = applyEventToBlocks([], event);
     assert.equal(snapshot.languageSwitch, language);
     assert.deepEqual(snapshot.blocks, []);
+    // 老 <COMPONENT type=language_switch> 标签不再触发切换，源码仍被协议层吞掉。
+    assert.equal(parse({ scene: 'ask', type: 'language_switch', data: { language } })
+      .some(item => item.event === 'language_switch'), false);
   });
 }
 test('角色和音色标签保留正文，历史跳转不执行', () => {

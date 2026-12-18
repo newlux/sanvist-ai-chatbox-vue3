@@ -40,16 +40,17 @@ function turn() {
   };
 }
 
-test('TIPS 标签分片解析为临时提示，空白不清除提示，首段正文原地替换', () => {
+test('顶层 tips 事件取 data.text 展示为临时提示，空白不清除提示，首段正文原地替换', () => {
   const stream = turn();
-  for (const chunk of '<TIPS>正在查询设备</TIPS>') stream.message(chunk);
+  stream.receive({ event: 'tips', data: { text: '正在查询设备' } });
   assert.deepEqual(stream.displayed, [['tips', '正在查询设备']]);
   assert.equal(stream.answer, '');
   stream.message('\n');
   assert.equal(stream.displayed[0][0], 'tips');
   stream.message('设备正常。');
   stream.message('\n\n');
-  stream.message('检查完成。<TIPS>迟到的提示</TIPS>');
+  stream.message('检查完成。');
+  stream.receive({ event: 'tips', data: { text: '迟到的提示' } });
   assert.deepEqual(stream.displayed, [['answer', '设备正常。\n\n检查完成。']]);
 });
 
@@ -105,12 +106,12 @@ test('正式引导卡到达时清除临时提示和处理状态，保留设备�
   assert.equal(result.processStatus.title, undefined);
 });
 
-test('工作流收尾重放提示时移除所有临时提示', () => {
+test('工作流收尾重放时移除所有临时提示，只留正式正文', () => {
   const stream = turn();
-  const answer = '<TIPS>正在查询</TIPS><TIPS>正在整理</TIPS>';
-  stream.message(answer);
-  stream.receive({ event: 'workflow_finished', data: { status: 'succeeded', outputs: { answer } } });
-  assert.deepEqual(stream.displayed, []);
+  stream.receive({ event: 'tips', data: { text: '正在查询' } });
+  stream.receive({ event: 'tips', data: { text: '正在整理' } });
+  stream.receive({ event: 'workflow_finished', data: { status: 'succeeded', outputs: { answer: '正式结果' } } });
+  assert.deepEqual(stream.displayed, [['answer', '正式结果']]);
 });
 
 test('英文引导卡正文中的双语提示在实时和历史回答中都被剥离', () => {
@@ -133,10 +134,12 @@ test('英文引导卡正文中的双语提示在实时和历史回答中都被�
   }]);
 });
 
-test('小写 TIPS 可跨分片，前面的 Unicode 正文不会切错', () => {
+test('老 TIPS 标签只被吞掉不产出提示，提示统一由顶层事件下发', () => {
   const stream = turn();
   stream.message('<ti');
   stream.message('ps>Checking</tips>');
+  assert.deepEqual(stream.displayed, []);
+  stream.receive({ event: 'tips', data: { text: 'Checking' } });
   assert.deepEqual(stream.displayed, [['tips', 'Checking']]);
   stream.message('Straße <tips>内部状态</tips> open.');
   assert.equal(stream.answer, 'Straße  open.');
@@ -147,15 +150,15 @@ test('SANVIST answer 内的 TIPS 跨事件分片也不进入正文', () => {
   stream.message(wrap('<TI'));
   stream.message(wrap('PS>查询中</TI'));
   stream.message(wrap('PS>'));
-  assert.deepEqual(stream.displayed, [['tips', '查询中']]);
+  assert.deepEqual(stream.displayed, []);
   stream.message(wrap('查询结果'));
   assert.equal(stream.answer, '查询结果');
   assert.deepEqual(stream.displayed, [['answer', '查询结果']]);
 });
 
-test('只有 TIPS 流式到达时，工作流收尾的纯正文会替换提示', () => {
+test('只有顶层 tips 到达时，工作流收尾的纯正文会替换提示', () => {
   const stream = turn();
-  stream.message('<TIPS>等待结果</TIPS>');
+  stream.receive({ event: 'tips', data: { text: '等待结果' } });
   stream.receive({ event: 'workflow_finished', data: { status: 'succeeded', outputs: { answer: '正式结果' } } });
   assert.deepEqual(stream.displayed, [['answer', '正式结果']]);
 });

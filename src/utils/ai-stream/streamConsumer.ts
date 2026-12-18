@@ -26,6 +26,10 @@ export interface ChatStreamSnapshot {
   languageSwitch?: string;
   /** 本轮出现的「播报稿」（speech 事件 / COMPONENT type=voice 的 data.text）：有值时只播它 */
   speechText?: string;
+  /** 本轮下发的「已切换好」音色值（voice_style 事件的 data.style）：落存储并供后续 TTS 使用 */
+  voiceStyle?: string;
+  /** 本轮下发的二维码回执（qrcode 事件）：作为跳二维码页的触发信号 */
+  qrcode?: { text?: string; content?: string };
   processSubtitle?: string | null;
   processStatus?: {
     phase: "thinking" | "succeeded" | "failed" | "stopped";
@@ -43,6 +47,11 @@ export interface ConsumeChatStreamOptions {
   flushIntervalMs?: number;
   /** 会话已被新请求或停止操作取代，立即停止消费且不再提交快照 */
   isStale?: () => boolean;
+  /**
+   * 音色切换回执的即时出口：voice_style 事件一解析出来就回调，不等待 64ms 的快照批处理。
+   * 语音控制切音色后紧接着的确认文案会立刻送 TTS，晚一拍落库就会用旧音色播「已切换成功」。
+   */
+  onVoiceStyle?: (style: string) => void;
   onSnapshot: (snapshot: ChatStreamSnapshot) => void;
 }
 
@@ -87,6 +96,8 @@ export async function consumeChatStream(
         ? previousSpeech + update.speechText
         : update.speechText;
     }
+    if (update.voiceStyle) snapshot.voiceStyle = update.voiceStyle;
+    if (update.qrcode) snapshot.qrcode = update.qrcode;
     if (update.processSubtitle !== undefined) snapshot.processSubtitle = update.processSubtitle;
     if (update.processStatus) snapshot.processStatus = update.processStatus;
     if (replacedTips && snapshot.processStatus) {
@@ -127,6 +138,13 @@ export async function consumeChatStream(
       if (isStale()) break;
       if (chunk.error) throw chunk.error;
       if (!chunk.result) continue;
+
+      // 音色回执必须比播报稿先落地：两者可能相隔几帧到，
+      // 等 snapshot 批处理的话确认文案会抢先用旧音色发 /speech/tts/v2/stream。
+      if (chunk.result.event === "voice_style") {
+        const style = String(chunk.result.data?.style || "").trim();
+        if (style) options.onVoiceStyle?.(style);
+      }
 
       flusher.push(chunk.result);
       if (chunk.result.event === "message_end") {
