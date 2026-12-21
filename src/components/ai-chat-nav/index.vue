@@ -74,23 +74,23 @@ const DEFAULT_NAV_ITEMS: NavItem[] = [
     // 直达作业指导对话页；引导页 /pages/guide-init/index 保留，但不再作为入口
     url: "/pages/guide/index",
   },
-  {
-    key: "ai-form",
-    titleKey: "nav-task",
-    icon: iconForm,
-    subagent: "task",
-    mode: "page",
-    // 直达任务协同对话页；引导页 /pages/task-init/index 保留，但不再作为入口
-    url: "/pages/task/index",
-  },
-  {
-    key: "repair-master-ai",
-    titleKey: "nav-repair",
-    icon: iconRepair,
-    subagent: "repair",
-    mode: "page",
-    url: "/pages/repair/index",
-  },
+  // {
+  //   key: "ai-form",
+  //   titleKey: "nav-task",
+  //   icon: iconForm,
+  //   subagent: "task",
+  //   mode: "page",
+  //   // 直达任务协同对话页；引导页 /pages/task-init/index 保留，但不再作为入口
+  //   url: "/pages/task/index",
+  // },
+  // {
+  //   key: "repair-master-ai",
+  //   titleKey: "nav-repair",
+  //   icon: iconRepair,
+  //   subagent: "repair",
+  //   mode: "page",
+  //   url: "/pages/repair/index",
+  // },
 ];
 
 const navItems = computed(() => {
