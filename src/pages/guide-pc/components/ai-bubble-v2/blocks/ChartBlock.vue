@@ -47,7 +47,8 @@ const DEFAULT_CATEGORY_WIDTH = 96;
 const MIN_CATEGORY_WIDTH = 72;
 const DEFAULT_FONT_SIZE = 11;
 const DEFAULT_FONT_FAMILY = "sans-serif";
-const DEFAULT_GRID_SIDE = 16;
+/** 画布左右基础留白：压到 8px，让绘图区更贴近正文左边缘（与文字对齐） */
+const DEFAULT_GRID_SIDE = 8;
 const DEFAULT_GRID_TOP = 12;
 const DEFAULT_GRID_BOTTOM = 24;
 const DEFAULT_AXIS_NAME_GAP = 24;
@@ -116,13 +117,37 @@ function normalizeSeries(series: any[], textColor: string) {
     const label = baseLabel && typeof baseLabel === "object" && !isInsideLabel
       ? { ...baseLabel, color: textColor }
       : baseLabel;
+    /**
+     * 折线图兜底：后端有时只给点位样式（symbol / itemStyle.color），漏给 lineStyle
+     * 或给了 width:0 / show:false，画布上就只剩点位、看不到折线。这里统一补一条可见的线：
+     * 颜色优先取 lineStyle.color，其次 series.color / itemStyle.color / 首个点位色；
+     * 后端显式给了有效线宽则原样保留。
+     */
+    const lineColor = String(
+      item.lineStyle?.color
+      || item.color
+      || (Array.isArray(item.itemStyle?.color) ? item.itemStyle.color[0] : item.itemStyle?.color)
+      || "#3b82f6",
+    );
+    const lineStyle = item.type === "line"
+      ? {
+          ...item.lineStyle,
+          // 折线图必须画出折线：强制 show，线宽缺省补 2，透明色 / opacity:0 换成可见值
+          show: true,
+          width: Number(item.lineStyle?.width) > 0 ? item.lineStyle.width : 2,
+          opacity: Number(item.lineStyle?.opacity) > 0 ? item.lineStyle.opacity : 1,
+          color: lineColor === "transparent" ? "#3b82f6" : lineColor,
+        }
+      : undefined;
+
     const colors = Array.isArray(item.itemStyle?.color) ? [...item.itemStyle.color] : null;
-    if (!colors?.length) return { ...item, label };
+    if (!colors?.length) return { ...item, label, ...(lineStyle ? { lineStyle } : {}) };
 
     const data = Array.isArray(item.data) ? item.data : [];
     return {
       ...item,
       label,
+      ...(lineStyle ? { lineStyle } : {}),
       itemStyle: { ...item.itemStyle, color: undefined },
       data: data.map((point: any, index: number) => {
         const pointStyle =
@@ -273,8 +298,31 @@ function applyAxisTheme(axis: any, textColor: string, lineColor: string) {
 
 function axisLabelExtent(axis: any) {
   const labels = Array.isArray(axis?.data) ? axis.data.map(textOf) : [];
-  if (!labels.length) return 0;
-  return Math.max(...labels.map(label => longestLineWidth(label, axis.axisLabel)));
+  if (labels.length) return Math.max(...labels.map(label => longestLineWidth(label, axis.axisLabel)));
+  /**
+   * 数值轴（value/log）没有 data 数组，旧实现直接返回 0，grid.left 只剩基础留白，
+   * Y 轴刻度（100/80/60…）就会被挤到画布外或与正文左边缘对不齐。
+   * 这里按 min/max/interval 推算最宽刻度文本，让网格边缘恰好容纳刻度并贴住正文。
+   */
+  const type = String(axis?.type || "").toLowerCase();
+  // time 轴刻度是日期文本，不能用数字宽度估算；其余按数值轴处理。
+  if (type === "time") return 0;
+  const hasBounds = Number.isFinite(Number(axis?.min)) || Number.isFinite(Number(axis?.max));
+  if (type !== "value" && type !== "log" && !hasBounds) return 0;
+  const fontSize = Number(axis?.axisLabel?.fontSize) || DEFAULT_FONT_SIZE;
+  const min = Number(axis?.min);
+  const max = Number(axis?.max);
+  const interval = Number(axis?.interval);
+  const samples: number[] = [];
+  if (Number.isFinite(min) && Number.isFinite(max)) {
+    if (Number.isFinite(interval) && interval > 0) {
+      for (let value = min; value <= max + interval / 2; value += interval) samples.push(value);
+    } else {
+      samples.push(min, max);
+    }
+  }
+  if (!samples.length) samples.push(0, 100);
+  return Math.max(0, ...samples.map(value => estimateTextWidth(String(Math.round(value)), fontSize)));
 }
 
 function axisBottomSpace(axis: any) {
@@ -310,20 +358,13 @@ function resolveTopSpace(option: any, xAxes: any[], yAxes: any[], series: any[],
 }
 
 function createDefaultGrid(option: any, xAxes: any[], yAxes: any[], series: any[], chartWidth: number) {
-  const leftAxes = yAxes.filter(axis => axis?.position !== "right");
   const rightAxes = yAxes.filter(axis => axis?.position === "right");
   const bottomAxes = xAxes.filter(axis => axis?.position !== "top");
 
-  const requiredLeft = Math.max(
-    DEFAULT_GRID_SIDE,
-    ...leftAxes.map(
-      axis => axisLabelExtent(axis) + (axis?.name ? DEFAULT_AXIS_NAME_GAP : 0) + 12,
-    ),
-  );
   const requiredRight = Math.max(
     DEFAULT_GRID_SIDE,
     ...rightAxes.map(
-      axis => axisLabelExtent(axis) + (axis?.name ? DEFAULT_AXIS_NAME_GAP : 0) + 12,
+      axis => axisLabelExtent(axis) + (axis?.name && axis?.nameLocation === "middle" ? DEFAULT_AXIS_NAME_GAP : 0) + 12,
     ),
   );
   const bottom = Math.max(DEFAULT_GRID_BOTTOM, ...bottomAxes.map(axisBottomSpace));
@@ -332,9 +373,13 @@ function createDefaultGrid(option: any, xAxes: any[], yAxes: any[], series: any[
     top: resolveTopSpace(option, xAxes, yAxes, series, chartWidth),
     right: Math.ceil(requiredRight),
     bottom,
-    // 额外预留刻度与画布边缘的安全距离，防止首位数字被裁切。
-    left: Math.ceil(requiredLeft + 10),
-    containLabel: false,
+    /**
+     * 左侧贴正文：left 只留基础间距，真实刻度宽度交给 containLabel 让 ECharts 按渲染文本计算。
+     * 不能改成 containLabel:false + 手算宽度 —— Y 轴刻度带 formatter（千分位 1,000 / 84,583.7）
+     * 或后端没给 min/max 时，估算值会远小于真实文本，标签就溢出画布左边缘被裁掉。
+     */
+    left: DEFAULT_GRID_SIDE,
+    containLabel: true,
   };
 }
 
@@ -396,7 +441,14 @@ function normalizeOption(
         top: defaultGrid.top,
         right: Math.max(Number(option.grid.right) || 0, defaultGrid.right),
         bottom: Math.max(Number(option.grid.bottom) || 0, defaultGrid.bottom),
-        left: Math.max(Number(option.grid.left) || 0, defaultGrid.left + 10),
+        /**
+         * 左侧与上方正文对齐：不沿用后端偏大的 grid.left。
+         * 顶层 event=echarts 下发的 option 常自带 grid.left（如 60 / "10%"），
+         * 旧写法 Math.max(后端值, defaultGrid.left+2) 会保留它，把 Y 轴刻度推离画布左边缘。
+         * 统一用基础留白 + containLabel:true：既贴正文，又让 ECharts 按真实刻度文本
+         * （千分位 1,000 / 84,583.7 等）自动留足空间，避免左侧数字被裁切。
+         */
+        left: DEFAULT_GRID_SIDE,
         containLabel: true,
       };
     }

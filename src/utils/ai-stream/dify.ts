@@ -607,7 +607,12 @@ function parseAskStreamEvent(value: Record<string, unknown> | null) {
   }
   const block = parseAskBlock(value);
   if (block?.type === "table") return { event: "table" as const, data: block.payload };
-  if (block?.type === "chart") return { event: "chart" as const, data: block.payload };
+  /**
+   * 老 `<COMPONENT type="echarts">` 标签不再作为图表依据：新版 /chat-messages 用顶层
+   * `event=echarts` 下发（见 createDifyEventNormalizer）。这里不产出 chart 事件，
+   * 返回 null 让上层吞掉标签源码，避免 JSON 漏进气泡或 TTS。
+   * 历史消息解析（extractDifyHistoryBlocks）仍走 parseAskBlock 的 echarts 分支，老会话图表照常显示。
+   */
   if (block?.type === "ask-slot") return { event: "ask_slot" as const, data: { ...block.payload, auto_open: true } };
   if (block?.type === "assistant-navigation") {
     return { event: "assistant_navigation" as const, data: { ...block.payload, auto_open: true } };
@@ -1194,6 +1199,17 @@ export function createDifyEventNormalizer() {
       return { event: "qrcode", ...getReferences(data), data: { text, content } };
     }
 
+    /**
+     * 异常全部加急回执：新版 /chat-messages 用顶层 `event=emergency` 直接下发，
+     * 作为「这一轮把异常列表全部加急」的权威触发信号，走原来 <EMERGENCY> 标签的同一套加急逻辑
+     * （见 useChatSend 的 resolveEmergencyTurn / urgentAllReportInsightEvents）。
+     * 不落卡片、不进正文，只把信号带进快照；放在会话引用校验之前，回执可能单独下发。
+     * 老 <EMERGENCY> 标签与 metadata.emergency 仍作为兜底保留，逻辑不变。
+     */
+    if (event === "emergency") {
+      return { event: "emergency", ...getReferences(data), data: {} };
+    }
+
     const { conversationId, messageId, taskId } = getReferences(data);
     if (conversationId == null || messageId == null) return null;
 
@@ -1241,6 +1257,26 @@ export function createDifyEventNormalizer() {
         messageId,
         taskId,
         data: slot,
+      };
+    }
+
+    /**
+     * 图表：新版 /chat-messages 用顶层 `event=echarts` 直接下发，`data` 就是 ECharts option
+     * （兼容 `data.option` / `data.layout` 的包装形态）。归一成既有 chart 事件后，
+     * 渲染与重放去重都走老链路；老 `<COMPONENT type="echarts">` 标签不再作为图表依据。
+     * 与 ask/slot 一样需要会话引用把卡片挂到当前消息。
+     */
+    if (event === "echarts") {
+      const detail = asRecord(data.data) || {};
+      const option = asRecord(detail.option) || detail;
+      if (!Object.keys(option).length) return null;
+      const layout = detail.layout && typeof detail.layout === "object" ? detail.layout : undefined;
+      return {
+        event: "chart",
+        conversationId,
+        messageId,
+        taskId,
+        data: { option, ...(layout ? { layout } : {}) },
       };
     }
 

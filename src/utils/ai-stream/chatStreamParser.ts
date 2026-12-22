@@ -61,6 +61,11 @@ export interface StreamBlockUpdate {
    * 由 useChatSend 走既有的跳二维码页逻辑。text = 气泡文案，content = 二维码编码内容。
    */
   qrcode?: { text?: string; content?: string };
+  /**
+   * 本轮下发的「异常全部加急」回执（emergency 事件）：不落 block，只把触发信号带进快照，
+   * 由 useChatSend 走既有的批量加急逻辑。
+   */
+  emergency?: boolean;
   processSubtitle?: string | null;
   processStatus?: {
     phase: "thinking" | "succeeded" | "failed" | "stopped";
@@ -612,6 +617,16 @@ function reduceEventToBlocks(
           text: String(event.data?.text || "").trim(),
           content: String(event.data?.content || "").trim(),
         },
+      };
+    }
+    case "emergency": {
+      /**
+       * 异常全部加急回执（顶层 event=emergency）：与播报稿 / 音色回执同一类「动作」，
+       * 不落 block、不进正文，只把触发信号带进快照，由 useChatSend 走原来的批量加急逻辑。
+       */
+      return {
+        ...base,
+        emergency: true,
       };
     }
     case "image": {

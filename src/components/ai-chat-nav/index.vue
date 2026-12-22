@@ -65,15 +65,15 @@ const { t } = useI18n();
 // 听汇报只在概览卡 / 对话里的入口卡出现，不再占底部胶囊位
 // 三项在任何端都展示（PC 内嵌 / 桌面浏览器与 APP 一致，不再按端裁剪）
 const DEFAULT_NAV_ITEMS: NavItem[] = [
-  {
-    key: "fix-master-ai",
-    titleKey: "nav-guide",
-    icon: iconHelp,
-    subagent: "guide",
-    mode: "page",
-    // 直达作业指导对话页；引导页 /pages/guide-init/index 保留，但不再作为入口
-    url: "/pages/guide/index",
-  },
+  // {
+  //   key: "fix-master-ai",
+  //   titleKey: "nav-guide",
+  //   icon: iconHelp,
+  //   subagent: "guide",
+  //   mode: "page",
+  //   // 直达作业指导对话页；引导页 /pages/guide-init/index 保留，但不再作为入口
+  //   url: "/pages/guide/index",
+  // },
   // {
   //   key: "ai-form",
   //   titleKey: "nav-task",

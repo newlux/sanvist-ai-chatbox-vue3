@@ -508,9 +508,11 @@ export interface MessageEndEvent {
  *   不落卡片也不进正文，只把「已切换好」的音色落库并供后续 TTS 使用。
  * - `qrcode`：二维码回答回执（顶层 event=qrcode），不落卡片也不进正文，
  *   只作为「这一轮跳二维码页」的触发信号；文案 / 编码内容仍取 data 与 metadata。
+ * - `emergency`：异常全部加急回执（顶层 event=emergency），不落卡片也不进正文，
+ *   只作为「这一轮把异常列表全部加急」的触发信号，走原来 <EMERGENCY> 标签的同一套加急逻辑。
  */
 export interface ProtocolEvent {
-  event: "assistant_scene" | "language_switch" | "color_switch" | "speech" | "voice_style" | "qrcode";
+  event: "assistant_scene" | "language_switch" | "color_switch" | "speech" | "voice_style" | "qrcode" | "emergency";
   conversationId?: Identifier;
   messageId?: Identifier;
   taskId?: Identifier;

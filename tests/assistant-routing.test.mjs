@@ -57,6 +57,50 @@ test('普通业务槽位仍提交可读 label，多步骤表单保持原协议',
   assert.equal(buildAskSlotQuery({ slot: { slot_name: 'time' }, selectedOptions: [{ label: '昨天', value: 'yesterday' }] }), '昨天');
   assert.equal(buildAskSlotQuery({ answers: [{ question: '设备', answer: '泵车' }] }), 'Q1: 设备，A1: 泵车');
 });
+test('顶层 event=echarts 的 data 归一成 chart 块，老标签不再产出图表', () => {
+  const normalize = createDifyEventNormalizer();
+  const option = { series: [{ type: 'bar', data: [1, 2, 3] }], xAxis: { type: 'category', data: ['a', 'b', 'c'] } };
+  const event = normalize({
+    event: 'echarts',
+    conversation_id: 'session-1',
+    message_id: 'message-1',
+    data: option,
+  });
+  assert.equal(event.event, 'chart');
+  assert.equal(event.conversationId, 'session-1');
+  assert.deepEqual(event.data.option, option);
+  const snapshot = applyEventToBlocks([], event);
+  assert.equal(snapshot.blocks.length, 1);
+  assert.equal(snapshot.blocks[0].type, 'chart');
+  assert.deepEqual(snapshot.blocks[0].payload.option, option);
+  // 包装形态：data.option + data.layout
+  const wrapped = normalize({
+    event: 'echarts',
+    conversation_id: 's',
+    message_id: 'm',
+    data: { option, layout: { width: 600 } },
+  });
+  assert.deepEqual(wrapped.data.option, option);
+  assert.deepEqual(wrapped.data.layout, { width: 600 });
+  // 老 <COMPONENT type=echarts> 标签在流式阶段不再产出图表，源码仍被吞掉
+  assert.equal(parse({ scene: 'ask', type: 'echarts', data: option }).some(item => item.event === 'chart'), false);
+});
+test('顶层 event=emergency 归一成动作信号，带进快照且不落 block', () => {
+  const normalize = createDifyEventNormalizer();
+  const event = normalize({
+    event: 'emergency',
+    conversation_id: 'session-1',
+    message_id: 'message-1',
+    data: {},
+  });
+  assert.equal(event.event, 'emergency');
+  assert.equal(event.conversationId, 'session-1');
+  // 回执可能单独下发、不带会话引用
+  assert.equal(normalize({ event: 'emergency', data: {} }).event, 'emergency');
+  const snapshot = applyEventToBlocks([], event);
+  assert.equal(snapshot.emergency, true);
+  assert.equal(snapshot.blocks.length, 0);
+});
 test('顶层 event=slot 的 response_language 按 selection 单多选，label 展示 value 提交', () => {
   const normalize = createDifyEventNormalizer();
   const option = { label: '中文', value: 'zh_CN' };

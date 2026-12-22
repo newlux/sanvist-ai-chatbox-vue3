@@ -272,23 +272,26 @@ function resolveReportStyleTurn(blocks: ReturnType<typeof buildInitialBlocks>) {
 }
 
 /**
- * 「异常全部加急」标签 `<EMERGENCY>…</EMERGENCY>`：正文去掉标签源码，命中即触发一次批量加急。
+ * 「异常全部加急」回执：新版由顶层 `event=emergency` 直接给出触发信号，
+ * 不再从正文的 `<EMERGENCY>` 标签判断。触发后的加急逻辑（拉全量异常列表 → 逐条加急）完全不变。
  *
- * 标签可能出现在两种地方：
- * - 流式正文（message 事件）里 → 从气泡正文里剥掉；
- * - 只在 `workflow_finished.outputs.answer` 里（正文流没给）→ 从 metadata.outputs_answer 里剥掉，
+ * 标签仍保留两处兜底，只为兼容老会话 / 老工作流（新版正文不会再带标签）：
+ * - 流式正文（message 事件）里 → 从气泡正文里剥掉源码；
+ * - 只在 `workflow_finished.outputs.answer` 里 → 从 metadata.outputs_answer 里剥掉，
  *   否则二维码判定 / 听播兜底文本会带着尖括号。
+ * 但这两处只用于「剥源码」，不再作为触发依据。
  */
 function resolveEmergencyTurn(
   blocks: ReturnType<typeof buildInitialBlocks>,
   outputsAnswer?: string,
+  signal?: boolean,
 ) {
   const answerText = collectAnswerText(blocks);
   const parsed = parseEmergencyTag(answerText);
   const fallback = parseEmergencyTag(String(outputsAnswer || ""));
   return {
-    /** 正文或 outputs.answer 任一命中标签 */
-    matched: parsed.matched || fallback.matched,
+    /** 顶层 event=emergency 为权威触发信号；老标签 / metadata 命中作为兜底 */
+    matched: Boolean(signal) || parsed.matched || fallback.matched,
     /** 剥完标签的气泡正文 */
     text: parsed.text,
     /** 剥完标签的 outputs.answer；没命中时 undefined，保持 metadata 原样 */
@@ -823,12 +826,15 @@ export function useChatSend(scope?: string, handlers?: {
         onSnapshot: (snapshot) => {
           receivedContent = snapshot.receivedContent;
           /**
-           * 「异常全部加急」标签 `<EMERGENCY>…</EMERGENCY>`：
-           * 正文先剥掉标签源码（气泡里不显示），命中即触发一次「拉全量异常列表 → 逐条加急」。
-           * 工作流可能只在 workflow_finished.outputs.answer 里给这个标签（正文流里没有），
-           * 所以 metadata.outputs_answer 也要看一遍并剥掉源码。
+           * 「异常全部加急」：权威触发信号是顶层 `event=emergency`（snapshot.emergency），
+           * 命中即触发一次「拉全量异常列表 → 逐条加急」，逻辑与老标签一致。
+           * 老 `<EMERGENCY>` 标签 / metadata.outputs_answer 仍看一遍并剥掉源码（兼容老会话），但不再作为触发依据。
            */
-          const emergencyTurn = resolveEmergencyTurn(snapshot.blocks, snapshot.metadata?.outputs_answer);
+          const emergencyTurn = resolveEmergencyTurn(
+            snapshot.blocks,
+            snapshot.metadata?.outputs_answer,
+            snapshot.emergency,
+          );
           const emergencyBlocks = emergencyTurn.tagged
             ? withAnswerText(snapshot.blocks, emergencyTurn.text)
             : snapshot.blocks;
@@ -853,8 +859,8 @@ export function useChatSend(scope?: string, handlers?: {
           if (outputsVoiceParsed.matched && turnMetadata) {
             turnMetadata = { ...turnMetadata, outputs_answer: outputsVoiceParsed.text };
           }
-          // metadata.emergency 来自 workflow_finished（标签可能在 outputs 的非 answer 字段里），
-          // 正文 / outputs_answer 命中则作为双保险；两者都只触发一次。
+          // 权威触发是顶层 event=emergency（已并入 emergencyTurn.matched）；
+          // 老标签 / metadata.emergency 作为兜底，命中任一即触发，且只触发一次。
           if ((emergencyTurn.matched || Boolean(snapshot.metadata?.emergency)) && !emergencyUrgentStarted) {
             emergencyUrgentStarted = true;
             logger.info("[chat] emergency tag matched, urgent all report events");

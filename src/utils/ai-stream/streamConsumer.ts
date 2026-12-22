@@ -30,6 +30,8 @@ export interface ChatStreamSnapshot {
   voiceStyle?: string;
   /** 本轮下发的二维码回执（qrcode 事件）：作为跳二维码页的触发信号 */
   qrcode?: { text?: string; content?: string };
+  /** 本轮下发的异常全部加急回执（emergency 事件）：作为批量加急的触发信号 */
+  emergency?: boolean;
   processSubtitle?: string | null;
   processStatus?: {
     phase: "thinking" | "succeeded" | "failed" | "stopped";
@@ -98,6 +100,7 @@ export async function consumeChatStream(
     }
     if (update.voiceStyle) snapshot.voiceStyle = update.voiceStyle;
     if (update.qrcode) snapshot.qrcode = update.qrcode;
+    if (update.emergency) snapshot.emergency = true;
     if (update.processSubtitle !== undefined) snapshot.processSubtitle = update.processSubtitle;
     if (update.processStatus) snapshot.processStatus = update.processStatus;
     if (replacedTips && snapshot.processStatus) {
