@@ -99,6 +99,8 @@ interface DifyChatMessage {
   created_at?: number;
   createdAt?: number;
   status?: string;
+  /** 历史消息附带的顶层事件序列（新版图表走 event=echarts，不再写进 answer） */
+  events?: Record<string, unknown>[];
 }
 
 /** `[]` 在 JS 里是 truthy，不能用 `a || b` 取附件列表。 */
@@ -133,6 +135,7 @@ function toChatMessage(item: DifyChatMessage): ChatMessage {
     retrieverResources: item.retriever_resources || item.retrieverResources || [],
     createdAt: Number(item.created_at ?? item.createdAt ?? 0),
     status: item.status,
+    events: Array.isArray(item.events) ? item.events : [],
   };
 }
 

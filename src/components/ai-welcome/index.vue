@@ -302,6 +302,35 @@ const draft = ref("");
 const textareaRef = ref<{ focus?: () => void } | null>(null);
 
 const showSend = computed(() => textMode.value && Boolean(draft.value.trim()));
+/**
+ * 文本框高度按真实内容测量：4 行以内随内容增高、不滚动；
+ * 超过 4 行封顶 160rpx（4 × 40rpx）并在框内滚动（滚动条由 CSS 隐藏）。
+ * 按字符数估算会因为中英文宽度差异提前触发滚动，这里直接读原生 textarea 的 scrollHeight。
+ */
+const TEXTAREA_MIN_HEIGHT_PX = 20; // 40rpx = 1 行
+const TEXTAREA_MAX_HEIGHT_PX = 80; // 160rpx = 4 行
+const textareaContentHeight = ref(TEXTAREA_MIN_HEIGHT_PX);
+const textTextareaHeight = computed(() => `${Math.min(Math.max(textareaContentHeight.value, TEXTAREA_MIN_HEIGHT_PX), TEXTAREA_MAX_HEIGHT_PX)}px`);
+
+function syncTextareaHeight() {
+  const raw = textareaRef.value as unknown;
+  if (!raw || typeof HTMLElement === "undefined") return;
+  const host = raw instanceof HTMLElement ? raw : (raw as { $el?: unknown }).$el;
+  if (!(host instanceof HTMLElement)) return;
+  const inner = host.tagName === "TEXTAREA" ? host : host.querySelector("textarea");
+  if (!inner) return;
+  // 先把内层高度归零再读 scrollHeight，保证内容变少时高度也能跟着收回去
+  const prevHeight = inner.style.height;
+  inner.style.height = "0px";
+  const style = window.getComputedStyle(inner);
+  const padding = Number.parseFloat(style.paddingTop || "0") + Number.parseFloat(style.paddingBottom || "0");
+  textareaContentHeight.value = Math.max(0, inner.scrollHeight - padding);
+  inner.style.height = prevHeight;
+}
+
+watch([draft, textMode], () => {
+  void nextTick(syncTextareaHeight);
+}, { flush: "post" });
 
 /**
  * 键盘弹起的高度：文本态把整条工具栏顶到键盘上方。
@@ -500,15 +529,12 @@ onBeforeUnmount(() => {
           mode="aspectFit"
         />
       </view>
-      <view
-        v-if="textMode"
-        class="welcome__composer-field"
-        :class="{ 'welcome__composer-field--with-wave': duplexEnabled }"
-      >
+      <view v-if="textMode" class="welcome__composer-field">
         <textarea
           ref="textareaRef"
           class="welcome__composer-textarea"
           :value="draft"
+          :style="{ height: textTextareaHeight }"
           :placeholder="t('input-placeholder')"
           :auto-height="false"
           :adjust-position="false"
@@ -522,18 +548,6 @@ onBeforeUnmount(() => {
           @blur="emit('input-blur')"
           @confirm="sendDraft()"
         />
-        <!-- 声波图标（纯展示，不再做实时语音开关）：点在图标上等同点整条胶囊（点击说话） -->
-        <view
-          v-if="duplexEnabled"
-          class="welcome__composer-wave welcome__composer-wave--passive"
-        >
-          <image
-            class="welcome__composer-wave-icon"
-            :src="waveIconIdle"
-            mode="aspectFit"
-            aria-hidden="true"
-          />
-        </view>
       </view>
       <view
         v-else
@@ -1085,46 +1099,58 @@ onBeforeUnmount(() => {
   height: 40rpx;
 }
 
-/* 文本态：中间换成可输入的胶囊，材质 / 高度 / 圆角与「点击说话」完全一致 */
+/* 文本态：中间换成可输入的胶囊，材质 / 高度与「点击说话」一致；
+   圆角与问答页文本胶囊同为 44rpx，多行增高时不会变成全圆端 */
 .welcome__composer-field {
   display: flex;
   flex: 1;
   min-width: 0;
-  height: 88rpx;
+  min-height: 88rpx;
   align-items: center;
-  padding: 0 28rpx; // 14px，与问答页文本胶囊的左内边距接近
+  padding: 20rpx 32rpx; // 上下 10px 留白，与问答页文本胶囊同口径
   box-sizing: border-box;
-  border-radius: 90rpx;
+  border-radius: 44rpx;
   background: #0d0d0d30; // 与「点击说话」胶囊同一档
 }
 
-.welcome__composer-field--with-wave {
-  position: relative;
-  padding-right: 120rpx;
-}
-
+/* 与问答页 .input-bar__textarea 同口径：14px → 28rpx、纯白 #FFFFFF，
+   最多展示 4 行（4 × 40rpx），超过后框内滚动且不显示滚动条 */
 .welcome__composer-textarea {
   width: 100%;
-  height: 40rpx;
   min-height: 40rpx;
-  color: #0d0d0d;
+  max-height: 160rpx;
+  overflow-y: auto;
+  color: #ffffff;
   font-size: 28rpx; // 14px
   line-height: 40rpx;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
   background: transparent;
+  box-sizing: border-box;
+}
+
+.welcome__composer-textarea::-webkit-scrollbar,
+.welcome__composer-textarea :deep(textarea)::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 /* uni H5 的 <textarea> 实际是 uni-textarea 外壳 + 内层原生 textarea，
    内层也要吃同一套高度 / 字号，否则会撑到默认 150px */
 .welcome__composer-textarea :deep(textarea) {
-  height: 40rpx;
+  height: 100%;
   min-height: 40rpx;
+  box-sizing: border-box;
   color: inherit;
   font-size: inherit;
   line-height: 40rpx;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
   background: transparent;
 }
 
-/* 文本态占位「请输入内容」：压在蓝色渐变上，浅色也用纯白 #FFFFFF（原来是 #8E8E8E） */
+/* 文本态占位「请输入内容」：与输入文字同字号（14px → 28rpx）同色 #FFFFFF */
 .welcome__composer-placeholder {
   color: #ffffff;
   font-size: 28rpx;
@@ -1248,7 +1274,7 @@ onBeforeUnmount(() => {
 }
 
 .welcome--dark .welcome__composer-textarea {
-  color: #f2f3f5;
+  color: #ffffff;
 }
 
 // 深色同样是纯白，与问答页 .input-bar__placeholder 口径一致

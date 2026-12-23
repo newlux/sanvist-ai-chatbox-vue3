@@ -627,6 +627,8 @@ export interface ChatMessage {
   retrieverResources: Record<string, unknown>[];
   createdAt: number;
   status?: string;
+  /** 历史消息附带的顶层事件序列（如 event=echarts 的图表 option），仅用于回看还原富内容卡片 */
+  events?: Record<string, unknown>[];
 }
 
 export interface SubmitFeedbackParams {

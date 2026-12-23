@@ -218,6 +218,133 @@ function parseGuideImages(value: unknown) {
     .filter(item => item.url);
 }
 
+/**
+ * 来源引用归一化：evidence 里必须有 url 才算有效引用。
+ * 流式顶层 event=source 与历史标签都走这里，保证块 payload 形状一致。
+ */
+function normalizeSourceData(data: Record<string, unknown>) {
+  const evidence = Array.isArray(data.evidence) ? data.evidence.filter(item => asRecord(item)?.url) : [];
+  return evidence.length ? { evidence } : null;
+}
+
+/**
+ * 普通推荐问题归一化：items 里必须有 label，最多取 4 条。
+ * 对应老协议的 type=options，顶层 event=suggestion 也会复用。
+ */
+function normalizeSimpleSuggestionData(data: Record<string, unknown>) {
+  const items = Array.isArray(data.items)
+    ? data.items.filter(item => String(asRecord(item)?.label || "").trim()).slice(0, 4)
+    : [];
+  return items.length ? { title: "你还可以继续问", ...data, items } : null;
+}
+
+/**
+ * 多轮追问卡归一化：把 data.items[].options[] 展开成平铺的 options。
+ * 低端安卓 WebView 不支持 Array.prototype.flatMap，这里手写展开。
+ * 对应老协议的 type=suggestion，顶层 event=suggestion 也会复用。
+ */
+function normalizeGuideSuggestionData(data: Record<string, unknown>) {
+  const items = (Array.isArray(data.items) ? data.items : [])
+    .map(asRecord)
+    .filter((item): item is Record<string, unknown> => Boolean(item));
+  const options: Array<{ id: string; label: string }> = [];
+  items.forEach((item) => {
+    (Array.isArray(item.options) ? item.options : []).forEach((option) => {
+      const record = asRecord(option);
+      const label = String(record?.label || "").trim();
+      if (!label) return;
+      options.push({ id: String(record?.id || "").trim(), label });
+    });
+  });
+  if (!options.length) return null;
+  const first = items[0] || {};
+  return {
+    note: String(first.note || "").trim(),
+    question: String(first.suggestion_question || "").trim(),
+    other_text: String(first.other_text || "").trim(),
+    options,
+  };
+}
+
+/**
+ * 视频卡归一化：必须有 url，其余字段原样透传。
+ * 顶层 event=video 与历史标签都走这里，保证 payload 形状一致。
+ */
+function normalizeVideoData(data: Record<string, unknown>) {
+  return data.url ? { ...data } : null;
+}
+
+/**
+ * 开场引导卡归一化：text / lead_text 去掉临时提示，options 兼容
+ * `{option}` / `{label}` / 纯字符串三种写法统一成文案数组。
+ * 顶层 event=lead 与历史标签都走这里，规则与老协议完全一致。
+ */
+function normalizeGuideLeadData(data: Record<string, unknown>) {
+  const text = String(data.text || "").replace(TIPS_TAG_PATTERN, "").trim();
+  const leadText = String(data.lead_text || "").replace(TIPS_TAG_PATTERN, "").trim();
+  const options = (Array.isArray(data.options) ? data.options : [])
+    .map((item) => {
+      if (typeof item === "string") return item.trim();
+      const record = asRecord(item);
+      return String(record?.option || record?.label || record?.text || "").trim();
+    })
+    .filter(Boolean);
+  return text || options.length ? { text, lead_text: leadText, options } : null;
+}
+
+/**
+ * 指导步骤卡归一化：从 steps[] 拆出小结、过滤掉无标题的无效步骤，产出 guide-step 的 payload。
+ * 顶层 event=step 与历史标签都走这里，规则与老协议完全一致。
+ */
+function normalizeGuideStepData(data: Record<string, unknown>) {
+  // steps 里可能混着「步骤小结」这一条：先把它拆出来，剩下的才是真正的步骤。
+  // 小结不算步骤，不参与步骤条 / 进度 / 完成态的计算。
+  const rawSteps = Array.isArray(data.steps)
+    ? data.steps.map(asRecord).filter((item): item is Record<string, unknown> => Boolean(item))
+    : [];
+  // 顶层 step_summary 只做老协议兼容，优先用 steps 里拆出来的小结
+  let stepSummary = String(data.step_summary || "").trim();
+  // 小结标题：老协议顶层可能没有，从拆出的小结条目自带 title（如「步骤小结」）取
+  let stepSummaryTitle = String(data.step_summary_title || "").trim();
+  const realSteps: Record<string, unknown>[] = [];
+  for (const item of rawSteps) {
+    const extracted = extractStepSummary(item);
+    if (extracted) {
+      stepSummary = stepSummary || extracted;
+      stepSummaryTitle = stepSummaryTitle || String(item.title || "").trim();
+      continue;
+    }
+    realSteps.push(item);
+  }
+
+  const steps = realSteps
+    .map(item => ({
+      id: String(item.id || "").trim(),
+      title: String(item.title || "").trim(),
+      action: String(item.action || "").trim(),
+      verification: String(item.verification || "").trim(),
+      confirmation_question: String(item.confirmation_question || "").trim(),
+      confirm_text: String(item.confirm_text || "").trim(),
+      question_text: String(item.question_text || "").trim(),
+      photo_text: String(item.photo_text || "").trim(),
+      images: parseGuideImages(item.images),
+    }))
+    .filter(item => item.title);
+  if (!steps.length) return null;
+  return {
+    device_model: String(data.device_model || "").trim(),
+    title: String(data.title || "").trim(),
+    // 步骤卡左上角灰色小标签；老数据没有 note 时由页面退回 title
+    note: String(data.note || "").trim(),
+    overview: String(data.overview || "").trim(),
+    /** 整段指导的小结：从 steps 里拆出来的小结（全部确认完后展示） */
+    step_summary: stepSummary,
+    /** 小结标题（如「步骤小结」）：与摘要分开存放，完成态渲染在小结正文上方 */
+    step_summary_title: stepSummaryTitle,
+    steps,
+  };
+}
+
 function parseGuideBlock(value: Record<string, unknown> | null): { type: GuideBlockType; payload: Record<string, unknown> } | null {
   const type = String(value?.type || "").toLowerCase();
   const data = asRecord(value?.data) || {};
@@ -228,11 +355,12 @@ function parseGuideBlock(value: Record<string, unknown> | null): { type: GuideBl
     return items.length ? { type: "image", payload: { items } } : null;
   }
   if (type === "video") {
-    return data.url ? { type: "video", payload: data } : null;
+    const payload = normalizeVideoData(data);
+    return payload ? { type: "video", payload } : null;
   }
   if (type === "source") {
-    const evidence = Array.isArray(data.evidence) ? data.evidence.filter(item => asRecord(item)?.url) : [];
-    return evidence.length ? { type: "source", payload: { evidence } } : null;
+    const payload = normalizeSourceData(data);
+    return payload ? { type: "source", payload } : null;
   }
   // 老师傅（非分步骤）返回的导语文本：一句普通正文，显示在回答内容顶部并参与播报。
   // 新手（分步骤）由消费侧按 operator_role 过滤，这里统一解析成 voice 块。
@@ -250,25 +378,12 @@ function parseGuideBlock(value: Record<string, unknown> | null): { type: GuideBl
    *   点一条就当作用户提问发出去（与 suggestion 的交互一致）。
    */
   if (type === "lead") {
-    const text = String(data.text || "").replace(TIPS_TAG_PATTERN, "").trim();
-    const leadText = String(data.lead_text || "").replace(TIPS_TAG_PATTERN, "").trim();
-    const options = (Array.isArray(data.options) ? data.options : [])
-      .map((item) => {
-        if (typeof item === "string") return item.trim();
-        const record = asRecord(item);
-        return String(record?.option || record?.label || record?.text || "").trim();
-      })
-      .filter(Boolean);
-    if (!text && !options.length) return null;
-    return { type: "guide-lead", payload: { text, lead_text: leadText, options } };
+    const payload = normalizeGuideLeadData(data);
+    return payload ? { type: "guide-lead", payload } : null;
   }
   if (type === "options") {
-    const items = Array.isArray(data.items)
-      ? data.items.filter(item => String(asRecord(item)?.label || "").trim()).slice(0, 4)
-      : [];
-    return items.length
-      ? { type: "suggestion", payload: { title: "你还可以继续问", ...data, items } }
-      : null;
+    const payload = normalizeSimpleSuggestionData(data);
+    return payload ? { type: "suggestion", payload } : null;
   }
   // 核对任务与资料：一张卡对应一个步骤，step_id 用于步骤卡片翻页时定位
   if (type === "check") {
@@ -290,55 +405,8 @@ function parseGuideBlock(value: Record<string, unknown> | null): { type: GuideBl
   }
   // 指导步骤卡片：每步自带确认问题与三个选项文案（确认 / 提问 / 拍照）。
   if (type === "step") {
-    // steps 里可能混着「步骤小结」这一条：先把它拆出来，剩下的才是真正的步骤。
-    // 小结不算步骤，不参与步骤条 / 进度 / 完成态的计算。
-    const rawSteps = Array.isArray(data.steps)
-      ? data.steps.map(asRecord).filter((item): item is Record<string, unknown> => Boolean(item))
-      : [];
-    // 顶层 step_summary 只做老协议兼容，优先用 steps 里拆出来的小结
-    let stepSummary = String(data.step_summary || "").trim();
-    // 小结标题：老协议顶层可能没有，从拆出的小结条目自带 title（如「步骤小结」）取
-    let stepSummaryTitle = String(data.step_summary_title || "").trim();
-    const realSteps: Record<string, unknown>[] = [];
-    for (const item of rawSteps) {
-      const extracted = extractStepSummary(item);
-      if (extracted) {
-        stepSummary = stepSummary || extracted;
-        stepSummaryTitle = stepSummaryTitle || String(item.title || "").trim();
-        continue;
-      }
-      realSteps.push(item);
-    }
-
-    const steps = realSteps
-      .map(item => ({
-        id: String(item.id || "").trim(),
-        title: String(item.title || "").trim(),
-        action: String(item.action || "").trim(),
-        verification: String(item.verification || "").trim(),
-        confirmation_question: String(item.confirmation_question || "").trim(),
-        confirm_text: String(item.confirm_text || "").trim(),
-        question_text: String(item.question_text || "").trim(),
-        photo_text: String(item.photo_text || "").trim(),
-        images: parseGuideImages(item.images),
-      }))
-      .filter(item => item.title);
-    if (!steps.length) return null;
-    return {
-      type: "guide-step",
-      payload: {
-        device_model: String(data.device_model || "").trim(),
-        title: String(data.title || "").trim(),
-        // 步骤卡左上角灰色小标签；老数据没有 note 时由页面退回 title
-        note: String(data.note || "").trim(),
-        overview: String(data.overview || "").trim(),
-        /** 整段指导的小结：从 steps 里拆出来的小结（全部确认完后展示） */
-        step_summary: stepSummary,
-        /** 小结标题（如「步骤小结」）：与摘要分开存放，完成态渲染在小结正文上方 */
-        step_summary_title: stepSummaryTitle,
-        steps,
-      },
-    };
+    const payload = normalizeGuideStepData(data);
+    return payload ? { type: "guide-step", payload } : null;
   }
   /**
    * 场景追问卡（scene=guide / type=ask）：由「回复准备与产品组件」节点下发，
@@ -372,30 +440,8 @@ function parseGuideBlock(value: Record<string, unknown> | null): { type: GuideBl
   }
   // 多轮追问卡：options 是并行分支（区别于按顺序推进的 step 卡），选一个就发出去。
   if (type === "suggestion") {
-    const items = (Array.isArray(data.items) ? data.items : [])
-      .map(asRecord)
-      .filter((item): item is Record<string, unknown> => Boolean(item));
-    // 低端安卓 WebView 不支持 Array.prototype.flatMap，这里手写展开
-    const options: Array<{ id: string; label: string }> = [];
-    items.forEach((item) => {
-      (Array.isArray(item.options) ? item.options : []).forEach((option) => {
-        const record = asRecord(option);
-        const label = String(record?.label || "").trim();
-        if (!label) return;
-        options.push({ id: String(record?.id || "").trim(), label });
-      });
-    });
-    if (!options.length) return null;
-    const first = items[0] || {};
-    return {
-      type: "guide-suggestion",
-      payload: {
-        note: String(first.note || "").trim(),
-        question: String(first.suggestion_question || "").trim(),
-        other_text: String(first.other_text || "").trim(),
-        options,
-      },
-    };
+    const payload = normalizeGuideSuggestionData(data);
+    return payload ? { type: "guide-suggestion", payload } : null;
   }
   return null;
 }
@@ -773,6 +819,57 @@ export function extractDifyHistoryBlocks(value: unknown): DifyHistoryBlockData[]
 }
 
 /**
+ * 从历史消息附带的 `events` 数组还原富内容卡片。
+ *
+ * 新版 `/proxy/v1/messages` 不再把图表塞进 `answer` 的 `<COMPONENT type="echarts">` 标签，
+ * 而是把本轮顶层事件存进 `events` 数组，按 `event === "echarts"` 判定图表。
+ * 这里复用 `createDifyEventNormalizer` 的同一套归一化规则（兼容 `data` 即 option、
+ * `data.option` / `data.layout` 包装形态），保证历史与实时口径一致；正文仍由 answer 负责，
+ * 其他事件在回看历史时不重放。
+ */
+export function extractDifyHistoryEventBlocks(
+  events: unknown,
+  references?: { conversationId?: Identifier; messageId?: Identifier; taskId?: Identifier },
+): DifyHistoryBlockData[] {
+  const list = Array.isArray(events) ? events : [];
+  const normalize = createDifyEventNormalizer();
+  // getReferences 只认 snake_case；这里补上历史消息自身的会话引用，
+  // 否则归一化器会在会话引用校验处把事件判空丢掉。
+  const fallbackRefs = {
+    ...(references?.conversationId != null ? { conversation_id: references.conversationId } : {}),
+    ...(references?.messageId != null ? { message_id: references.messageId } : {}),
+    ...(references?.taskId != null ? { task_id: references.taskId } : {}),
+  };
+  const blocks: DifyHistoryBlockData[] = [];
+  for (const raw of list) {
+    const record = asRecord(raw);
+    if (!record || String(record.event || "").toLowerCase() !== "echarts") continue;
+    let payload = record;
+    // 兼容 data 为 JSON 字符串的情况（部分网关把 event data 序列化成字符串存下来）
+    if (typeof record.data === "string") {
+      try {
+        const parsed = asRecord(JSON.parse(record.data));
+        if (parsed) payload = { ...record, data: parsed };
+      }
+      catch {
+        // 解析不了就保留原样，交给归一化器判空
+      }
+    }
+    // 兼容 option 直接挂在顶层、或事件本身就是 ECharts option 的情况
+    if (!payload.data && (payload.option || payload.series || payload.xAxis || payload.yAxis)) {
+      payload = { ...payload, data: payload.option && typeof payload.option === "object" ? payload.option : payload };
+    }
+    const event = normalize({ ...fallbackRefs, ...payload });
+    const chartEvent = Array.isArray(event)
+      ? event.find(item => item && !(item instanceof Error) && item.event === "chart")
+      : event;
+    if (!chartEvent || chartEvent instanceof Error || chartEvent.event !== "chart") continue;
+    blocks.push({ type: "chart", payload: chartEvent.data });
+  }
+  return blocks;
+}
+
+/**
  * 历史消息是一段完整文本，不需要处理跨 SSE 分片；仅提取 SANVIST answer 事件的正文。
  * 若不包含有效 SANVIST 事件，按普通 Dify answer 原样返回。
  */
@@ -919,6 +1016,8 @@ export function createDifyEventNormalizer() {
 
     /** GUIDE 卡片入队；步骤卡 / 追问卡都要自动弹起等用户选，其余卡片交给对应 block 渲染。 */
     const appendGuideEvent = (guideBlock: { type: GuideBlockType; payload: Record<string, unknown> }) => {
+      // 已被顶层 event 接管的卡片在展开前就由 appendGuideBlock 拦掉，不会走到这里。
+      // 这里只保留 guide-check（独立的 type=check 标签，作业协同核对任务仍在用）等仍走标签的分支。
       if (guideBlock.type === "guide-step") {
         events.push({ event: "guide_step", ...references, data: { ...guideBlock.payload, auto_open: true } });
         return;
@@ -961,6 +1060,20 @@ export function createDifyEventNormalizer() {
         answerBetweenImages = false; // 新起一段图片区间，后续正文会重新标记
       }
       events.push({ event: guideBlock.type, ...references, data: guideBlock.payload });
+    };
+
+    /**
+     * 标签解析出的 GUIDE 卡片统一入口：已被顶层 event 接管的类型在展开前就整卡丢弃，
+     * 避免 step 展开出的 guide-check 详情卡从标签路径漏出（顶层 event=step 会自己展开一遍）。
+     * source / suggestion / guide-suggestion 也走这里，老标签只吞源码、不再产出事件；
+     * 历史消息解析（extractDifyHistoryBlocks）仍保留老标签兼容。
+     */
+    const appendGuideBlock = (guideBlock: { type: GuideBlockType; payload: Record<string, unknown> }) => {
+      if (guideBlock.type === "source" || guideBlock.type === "suggestion" || guideBlock.type === "guide-suggestion"
+        || guideBlock.type === "guide-step" || guideBlock.type === "guide-lead" || guideBlock.type === "video") {
+        return;
+      }
+      expandStepBlocks(guideBlock).forEach(item => appendGuideEvent(item));
     };
 
     const markers = wrappedAnswer ? [TIPS_OPEN] : PROTOCOL_MARKERS;
@@ -1038,7 +1151,7 @@ export function createDifyEventNormalizer() {
           customEvent = component.payload;
           if (component.kind === "guide") {
             const guideBlock = parseGuideBlock(customEvent);
-            if (guideBlock) expandStepBlocks(guideBlock).forEach(item => appendGuideEvent(item));
+            if (guideBlock) appendGuideBlock(guideBlock);
             receivedSanvistEvent = true;
             continue;
           }
@@ -1051,7 +1164,7 @@ export function createDifyEventNormalizer() {
         }
         if (tag === "GUIDE") {
           const guideBlock = parseGuideBlock(customEvent);
-          if (guideBlock) expandStepBlocks(guideBlock).forEach(item => appendGuideEvent(item));
+          if (guideBlock) appendGuideBlock(guideBlock);
           receivedSanvistEvent = true;
           continue;
         }
@@ -1214,6 +1327,48 @@ export function createDifyEventNormalizer() {
     if (conversationId == null || messageId == null) return null;
 
     /**
+     * 指导步骤卡：新版 /chat-messages 用顶层 `event=step` 直接下发，`data` 即原来的
+     * steps 组件 data（也兼容 `data.data` 包装）。与老 `<COMPONENT scene=guide type=step>`
+     * 标签一样展开成「一张步骤卡 + 每步一张详情卡」，两张卡靠 step_id 关联，下游
+     * chatStreamParser 分别落 guide-step / guide-check 块，展示 / 交互逻辑不变。
+     */
+    if (event === "step") {
+      const detail = asRecord(data.data) || data;
+      const payload = normalizeGuideStepData(detail);
+      if (!payload) return null;
+      const refs = { conversationId, messageId, taskId };
+      const block = { type: "guide-step" as const, payload };
+      return expandStepBlocks(block).map((item): ChatStreamEvent => {
+        if (item.type === "guide-step") {
+          return { event: "guide_step", ...refs, data: { ...item.payload, auto_open: true } };
+        }
+        return { event: "guide_check", ...refs, data: item.payload };
+      });
+    }
+
+    /**
+     * 视频卡：新版 /chat-messages 用顶层 `event=video` 直接下发，`data.url` 必填，
+     * 其余字段原样透传；与老 `<COMPONENT scene=guide type=video>` 标签同一套归一化规则。
+     */
+    if (event === "video") {
+      const detail = asRecord(data.data) || data;
+      const payload = normalizeVideoData(detail);
+      if (!payload) return null;
+      return { event: "video", conversationId, messageId, taskId, data: payload };
+    }
+
+    /**
+     * 开场引导卡：新版 /chat-messages 用顶层 `event=lead` 直接下发，产出 guide_lead
+     * 事件落 guide-lead 块；与老 `<COMPONENT scene=guide type=lead>` 标签同一套规则。
+     */
+    if (event === "lead") {
+      const detail = asRecord(data.data) || data;
+      const payload = normalizeGuideLeadData(detail);
+      if (!payload) return null;
+      return { event: "guide_lead", conversationId, messageId, taskId, data: payload };
+    }
+
+    /**
      * 选择槽位：新版 /chat-messages 用顶层 `event=slot` 直接下发选择框，
      * `data.slot_name` 为 voice_style / response_language 时取 `data.options`
      * （label 给人看、value 作为值）渲染成气泡内联选择框。之前是从 answer 正文的
@@ -1278,6 +1433,55 @@ export function createDifyEventNormalizer() {
         taskId,
         data: { option, ...(layout ? { layout } : {}) },
       };
+    }
+
+    /**
+     * 来源引用：新版 /chat-messages 用顶层 `event=source` 直接下发，`data.evidence[]`
+     * 只保留带 url 的条目后落 source 块（规则与老标签完全一致）。老 `<COMPONENT type=source>`
+     * 标签在流式阶段不再产出，源码仍由协议层吞掉；历史消息解析仍走老标签。
+     */
+    if (event === "source") {
+      const detail = asRecord(data.data) || data;
+      const payload = normalizeSourceData(detail);
+      if (!payload) return null;
+      return {
+        event: "source",
+        conversationId,
+        messageId,
+        taskId,
+        data: payload,
+      };
+    }
+
+    /**
+     * 推荐追问：新版 /chat-messages 用顶层 `event=suggestion` 直接下发，按 data 形态分两类：
+     * - `data.items[].options[]`（多轮追问）→ guide_suggestion 块，与老标签一样 auto_open；
+     * - `data.items[]`（普通推荐问题）→ suggestion 块，标题沿用「你还可以继续问」。
+     * 规则与老 `<COMPONENT type=suggestion/options>` 标签完全一致，只是不再依赖标签判断。
+     */
+    if (event === "suggestion") {
+      const detail = asRecord(data.data) || data;
+      const guidePayload = normalizeGuideSuggestionData(detail);
+      if (guidePayload) {
+        return {
+          event: "guide_suggestion",
+          conversationId,
+          messageId,
+          taskId,
+          data: { ...guidePayload, auto_open: true },
+        };
+      }
+      const simplePayload = normalizeSimpleSuggestionData(detail);
+      if (simplePayload) {
+        return {
+          event: "suggestion",
+          conversationId,
+          messageId,
+          taskId,
+          data: simplePayload,
+        };
+      }
+      return null;
     }
 
     // 将 Dify 工作流节点事件折叠为回答卡片标题状态；不渲染节点详情，避免干扰最终回答。

@@ -14,7 +14,7 @@ await build({
   define: { 'import.meta.env': '{}' },
 });
 const load = file => import(pathToFileURL(path.join(temp, file)));
-const { createDifyEventNormalizer, extractDifyHistoryBlocks } = await load('ai-stream/dify.mjs');
+const { createDifyEventNormalizer, extractDifyHistoryBlocks, extractDifyHistoryEventBlocks } = await load('ai-stream/dify.mjs');
 const { applyEventToBlocks } = await load('ai-stream/chatStreamParser.mjs');
 const { parseRoleTaggedAnswer } = await load('ai-stream/role-tag.mjs');
 const { parseVoiceStyleTag } = await load('ai-stream/voice-style-tag.mjs');
@@ -100,6 +100,191 @@ test('顶层 event=emergency 归一成动作信号，带进快照且不落 block
   const snapshot = applyEventToBlocks([], event);
   assert.equal(snapshot.emergency, true);
   assert.equal(snapshot.blocks.length, 0);
+});
+test('顶层 event=source 归一成 source 块，老标签不再产出引用', () => {
+  const normalize = createDifyEventNormalizer();
+  const evidence = [
+    { chunk_id: 'c1', url: 'https://example.com/a', title: '资料 A' },
+    { chunk_id: 'c2', title: '无链接' },
+  ];
+  const event = normalize({
+    event: 'source',
+    conversation_id: 'session-1',
+    message_id: 'message-1',
+    data: { evidence },
+  });
+  assert.equal(event.event, 'source');
+  assert.equal(event.conversationId, 'session-1');
+  assert.deepEqual(event.data.evidence, [evidence[0]]);
+  const snapshot = applyEventToBlocks([], event);
+  assert.equal(snapshot.blocks.length, 1);
+  assert.equal(snapshot.blocks[0].type, 'source');
+  assert.deepEqual(snapshot.blocks[0].payload.evidence, [evidence[0]]);
+  // evidence 里没有 url 时不产出空卡片
+  assert.equal(normalize({
+    event: 'source', conversation_id: 's', message_id: 'm',
+    data: { evidence: [{ chunk_id: 'c2', title: '无链接' }] },
+  }), null);
+  // 老 <COMPONENT type=source> 标签在流式阶段不再产出，源码仍被吞掉
+  assert.equal(parse({ scene: 'guide', type: 'source', data: { evidence } })
+    .some(item => item.event === 'source'), false);
+});
+test('顶层 event=suggestion 按 data 形态归一成 guide_suggestion / suggestion，老标签不再产出', () => {
+  const normalize = createDifyEventNormalizer();
+  const guideData = {
+    items: [{
+      note: '继续了解',
+      suggestion_question: '还想问什么？',
+      other_text: '其他问题',
+      options: [
+        { id: 'o1', label: '怎么保养' },
+        { id: 'o2', label: '多久检修' },
+      ],
+    }],
+  };
+  const guideEvent = normalize({
+    event: 'suggestion',
+    conversation_id: 'session-1',
+    message_id: 'message-1',
+    data: guideData,
+  });
+  assert.equal(guideEvent.event, 'guide_suggestion');
+  assert.equal(guideEvent.data.auto_open, true);
+  assert.equal(guideEvent.data.note, '继续了解');
+  assert.equal(guideEvent.data.question, '还想问什么？');
+  assert.deepEqual(guideEvent.data.options, [
+    { id: 'o1', label: '怎么保养' },
+    { id: 'o2', label: '多久检修' },
+  ]);
+  const guideSnapshot = applyEventToBlocks([], guideEvent);
+  assert.equal(guideSnapshot.blocks.length, 1);
+  assert.equal(guideSnapshot.blocks[0].type, 'guide-suggestion');
+
+  const simpleData = { items: [{ label: '怎么保养' }, { label: '多久检修' }] };
+  const simpleEvent = normalize({
+    event: 'suggestion', conversation_id: 's', message_id: 'm', data: simpleData,
+  });
+  assert.equal(simpleEvent.event, 'suggestion');
+  assert.equal(simpleEvent.data.title, '你还可以继续问');
+  assert.equal(simpleEvent.data.items.length, 2);
+  const simpleSnapshot = applyEventToBlocks([], simpleEvent);
+  assert.equal(simpleSnapshot.blocks[0].type, 'suggestion');
+  // 空 data 不产出空卡片
+  assert.equal(normalize({ event: 'suggestion', conversation_id: 's', message_id: 'm', data: {} }), null);
+  // 老标签在流式阶段不再产出，源码仍被吞掉
+  assert.equal(parse({ scene: 'guide', type: 'suggestion', data: guideData })
+    .some(item => item.event === 'guide_suggestion'), false);
+  assert.equal(parse({ scene: 'guide', type: 'options', data: simpleData })
+    .some(item => item.event === 'suggestion'), false);
+});
+test('历史消息仍解析老 suggestion/source 标签，仅供老会话还原', () => {
+  const sourceAnswer = '<COMPONENT>{"scene":"guide","type":"source","data":{"evidence":[{"chunk_id":"c1","url":"https://example.com/a"}]}}</COMPONENT>';
+  const sourceBlocks = extractDifyHistoryBlocks(sourceAnswer);
+  assert.equal(sourceBlocks[0].type, 'source');
+  const suggestionAnswer = '<COMPONENT>{"scene":"guide","type":"suggestion","data":{"items":[{"note":"继续","suggestion_question":"还想问什么？","options":[{"id":"o1","label":"怎么保养"}]}]}}</COMPONENT>';
+  const suggestionBlocks = extractDifyHistoryBlocks(suggestionAnswer);
+  assert.equal(suggestionBlocks[0].type, 'guide-suggestion');
+});
+test('历史消息 events 数组按 event=echarts 还原图表块，其他事件不重放', () => {
+  const option = { series: [{ type: 'line', data: [1, 2, 3] }], xAxis: { type: 'category', data: ['a', 'b', 'c'] } };
+  const refs = { conversationId: 's', messageId: 'm' };
+  // 历史 events 里的图表事件通常不带 conversation_id / message_id，靠外层消息补引用
+  const events = [
+    { event: 'message', answer: '正文' },
+    { event: 'echarts', data: option },
+    { event: 'tips', data: { text: '提示' } },
+    { event: 'echarts', data: { option, layout: { width: 600 } } },
+  ];
+  const blocks = extractDifyHistoryEventBlocks(events, refs);
+  assert.equal(blocks.length, 2);
+  assert.deepEqual(blocks.map(block => block.type), ['chart', 'chart']);
+  assert.deepEqual(blocks[0].payload.option, option);
+  assert.deepEqual(blocks[1].payload.option, option);
+  assert.deepEqual(blocks[1].payload.layout, { width: 600 });
+  // data 为 JSON 字符串 / option 挂在顶层也能还原
+  assert.deepEqual(extractDifyHistoryEventBlocks([{ event: 'echarts', data: JSON.stringify(option) }], refs)[0].payload.option, option);
+  assert.deepEqual(extractDifyHistoryEventBlocks([{ event: 'echarts', option }], refs)[0].payload.option, option);
+  // 事件自带 snake_case 引用时无需外层 references
+  assert.deepEqual(extractDifyHistoryEventBlocks([{ event: 'echarts', conversation_id: 's', message_id: 'm', data: option }]).map(block => block.type), ['chart']);
+  // 空 events / 无 echarts / 无会话引用不产出
+  assert.deepEqual(extractDifyHistoryEventBlocks([], refs), []);
+  assert.deepEqual(extractDifyHistoryEventBlocks([{ event: 'tips', data: { text: '提示' } }], refs), []);
+  assert.deepEqual(extractDifyHistoryEventBlocks([{ event: 'echarts', data: option }]), []);
+});
+test('顶层 event=step 展开成步骤卡 + 每步详情卡，老标签不再产出', () => {
+  const normalize = createDifyEventNormalizer();
+  const data = {
+    title: '更换滤芯',
+    note: '随车教练 — 司机上岗',
+    step_summary: '全部完成',
+    steps: [
+      { id: 's1', title: '停车熄火', action: '拉手刹', confirmation_question: '学会了吗？', confirm_text: '确认', question_text: '再讲一遍', photo_text: '拍照' },
+      { id: 's2', title: '打开机舱', action: '找到滤芯', confirmation_question: '学会了吗？', confirm_text: '确认', question_text: '再讲一遍', photo_text: '拍照' },
+    ],
+  };
+  const events = normalize({
+    event: 'step', conversation_id: 'session-1', message_id: 'message-1', data,
+  });
+  assert.ok(Array.isArray(events));
+  assert.equal(events.length, 3);
+  assert.deepEqual(events.map(item => item.event), ['guide_step', 'guide_check', 'guide_check']);
+  assert.equal(events[0].data.auto_open, true);
+  assert.equal(events[0].data.steps.length, 2);
+  assert.equal(events[0].data.step_summary, '全部完成');
+  assert.equal(events[1].data.step_id, 's1');
+  assert.equal(events[1].data.step_index, 1);
+  assert.equal(events[1].data.step_total, 2);
+  assert.deepEqual(events[2].data.options, ['确认', '再讲一遍', '拍照']);
+  assert.equal(events[2].data.is_last, true);
+  let snapshot = { blocks: [] };
+  for (const item of events) {
+    const next = applyEventToBlocks(snapshot.blocks, item);
+    snapshot = { blocks: next.blocks };
+  }
+  assert.deepEqual(snapshot.blocks.map(block => block.type), ['guide-step', 'guide-check', 'guide-check']);
+  // 老 <COMPONENT type=step> 标签在流式阶段不再产出（步骤卡与详情卡都不漏出）
+  assert.equal(parse({ scene: 'guide', type: 'step', data }).some(item => item.event === 'guide_step'), false);
+  assert.equal(parse({ scene: 'guide', type: 'step', data }).some(item => item.event === 'guide_check'), false);
+  // 历史消息仍还原老标签
+  const historyAnswer = `<COMPONENT>${JSON.stringify({ scene: 'guide', type: 'step', data })}</COMPONENT>`;
+  const historyTypes = extractDifyHistoryBlocks(historyAnswer).map(block => block.type);
+  assert.deepEqual(historyTypes, ['guide-step', 'guide-check', 'guide-check']);
+});
+test('顶层 event=video 归一成 video 块，老标签不再产出', () => {
+  const normalize = createDifyEventNormalizer();
+  const videoData = { url: 'https://example.com/v.mp4', title: '操作演示' };
+  const event = normalize({
+    event: 'video', conversation_id: 'session-1', message_id: 'message-1', data: videoData,
+  });
+  assert.equal(event.event, 'video');
+  assert.equal(event.data.url, videoData.url);
+  assert.equal(event.data.title, '操作演示');
+  const snapshot = applyEventToBlocks([], event);
+  assert.equal(snapshot.blocks[0].type, 'video');
+  // 无 url 不产出空卡片
+  assert.equal(normalize({ event: 'video', conversation_id: 's', message_id: 'm', data: {} }), null);
+  // 老标签在流式阶段不再产出
+  assert.equal(parse({ scene: 'guide', type: 'video', data: videoData }).some(item => item.event === 'video'), false);
+  // 历史消息仍还原
+  assert.equal(extractDifyHistoryBlocks(`<COMPONENT>${JSON.stringify({ scene: 'guide', type: 'video', data: videoData })}</COMPONENT>`)[0].type, 'video');
+});
+test('顶层 event=lead 归一成 guide_lead 块，老标签不再产出', () => {
+  const normalize = createDifyEventNormalizer();
+  const leadData = { text: '选择设备', lead_text: '请选择（单选）', options: [{ option: '泵车' }, '吊车'] };
+  const event = normalize({
+    event: 'lead', conversation_id: 'session-1', message_id: 'message-1', data: leadData,
+  });
+  assert.equal(event.event, 'guide_lead');
+  assert.equal(event.data.text, '选择设备');
+  assert.deepEqual(event.data.options, ['泵车', '吊车']);
+  const snapshot = applyEventToBlocks([], event);
+  assert.equal(snapshot.blocks[0].type, 'guide-lead');
+  // 无 text 且无 options 不产出空卡片
+  assert.equal(normalize({ event: 'lead', conversation_id: 's', message_id: 'm', data: {} }), null);
+  // 老标签在流式阶段不再产出
+  assert.equal(parse({ scene: 'guide', type: 'lead', data: leadData }).some(item => item.event === 'guide_lead'), false);
+  // 历史消息仍还原
+  assert.equal(extractDifyHistoryBlocks(`<COMPONENT>${JSON.stringify({ scene: 'guide', type: 'lead', data: leadData })}</COMPONENT>`)[0].type, 'guide-lead');
 });
 test('顶层 event=slot 的 response_language 按 selection 单多选，label 展示 value 提交', () => {
   const normalize = createDifyEventNormalizer();

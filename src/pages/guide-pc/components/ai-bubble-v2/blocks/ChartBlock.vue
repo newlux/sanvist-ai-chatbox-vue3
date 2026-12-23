@@ -45,6 +45,8 @@ const MAX_SIZE_RETRY = 8;
 /** 分类轴每项默认占用宽度；兼顾移动端可读性和横向滑动距离。 */
 const DEFAULT_CATEGORY_WIDTH = 96;
 const MIN_CATEGORY_WIDTH = 72;
+/** 分组柱状图每根柱的最小横向占位：保证柱顶数字（如 18.91）互不挤压 */
+const MIN_BAR_LABEL_SLOT = 30;
 const DEFAULT_FONT_SIZE = 11;
 const DEFAULT_FONT_FAMILY = "sans-serif";
 /** 画布左右基础留白：压到 8px，让绘图区更贴近正文左边缘（与文字对齐） */
@@ -105,17 +107,32 @@ function longestLineWidth(text: unknown, textStyle: Record<string, any> = {}) {
 }
 
 function normalizeSeries(series: any[], textColor: string) {
+  const barSeriesCount = series.filter(item => item?.type === "bar").length;
+  let barIndex = -1;
   return series.map((item) => {
     if (!item || typeof item !== "object") return item;
     const isBar = item.type === "bar";
+    if (isBar) barIndex += 1;
     const baseLabel = isBar
       ? { show: true, position: "top", formatter: "{c}", ...item.label }
       : item.label;
     // 数值标签（柱顶数字等）颜色跟主题，不跟随系列配色，避免深底上看不见；
     // 落在柱体内部的标签保留原色（通常白字压在色块上）。
     const isInsideLabel = String(baseLabel?.position || "").startsWith("inside");
+    /**
+     * 分组柱状图数据量大的时候，同组柱子挨得很近，柱顶数字会横向挤成一团
+     * （如 11.84 和 11.34 叠在一起）。这里按系列下标把相邻两列的标签上下
+     * 错开一档距离，并略收小字号；配合 chartMinWidth 给每根柱留出最小横向空间，
+     * 让所有数字都完整可见、互不重叠。后端显式给了 fontSize / distance 时仍尊重后端。
+     */
+    const groupedBarLabel = isBar && barSeriesCount > 1 && !isInsideLabel
+      ? {
+          fontSize: Math.min(Number(baseLabel?.fontSize) || DEFAULT_FONT_SIZE - 1, DEFAULT_FONT_SIZE - 1),
+          distance: barIndex % 2 === 0 ? 4 : 16,
+        }
+      : {};
     const label = baseLabel && typeof baseLabel === "object" && !isInsideLabel
-      ? { ...baseLabel, color: textColor }
+      ? { ...groupedBarLabel, ...baseLabel, color: textColor }
       : baseLabel;
     /**
      * 折线图兜底：后端有时只给点位样式（symbol / itemStyle.color），漏给 lineStyle
@@ -218,7 +235,11 @@ function normalizeLegend(legend: any, top: number, textColor: string) {
     itemWidth: item?.itemWidth ?? 12,
     itemHeight: item?.itemHeight ?? 8,
     itemGap: item?.itemGap ?? 12,
-    type: item?.type ?? "scroll",
+    /**
+     * 图例全部展示、超出自动换行：不再用 ECharts 的 scroll 分页模式
+     * （scroll 会出现「◀ 1/7 ▶」翻页控件，饼图设备名多的时候看不全）。
+     */
+    type: "plain",
     textStyle: {
       fontSize: DEFAULT_FONT_SIZE,
       overflow: "break",
@@ -230,6 +251,13 @@ function normalizeLegend(legend: any, top: number, textColor: string) {
 
 function resolveCategoryWidth(layout: ChartLayout | null | undefined) {
   return Math.max(MIN_CATEGORY_WIDTH, Number(layout?.categoryWidth) || DEFAULT_CATEGORY_WIDTH);
+}
+
+/** 分组柱状图按柱数撑开类目槽位，保证每根柱顶数字都有足够横向空间 */
+function resolveChartCategoryWidth(layout: ChartLayout | null | undefined, series: any[]) {
+  const base = resolveCategoryWidth(layout);
+  const barSeriesCount = (Array.isArray(series) ? series : []).filter(item => item?.type === "bar").length;
+  return barSeriesCount > 1 ? Math.max(base, barSeriesCount * MIN_BAR_LABEL_SLOT) : base;
 }
 
 function normalizeCategoryAxis(axis: any, categoryWidth?: number) {
@@ -383,11 +411,28 @@ function createDefaultGrid(option: any, xAxes: any[], yAxes: any[], series: any[
   };
 }
 
-function centerPolarSeries(series: any[]) {
+/**
+ * 饼图按上方标题 + 多行图例的实际高度动态定位，避免图例换行后压到环形图。
+ * 图例改成 plain 全部展示后，设备多时可能占三四行；原来固定 center「50%, 55%」
+ * 会让环形图顶到图例上。这里在剩余画布区域里居中并收紧半径，
+ * 后端显式给了 center / radius 时仍尊重后端配置。
+ */
+function centerPolarSeries(series: any[], titleSpace: number, legendSpace: number, chartWidth: number) {
+  // 与 .chart-block__canvas 的 min-height: 280px / aspect-ratio: 4 / 3 对齐
+  const chartHeight = Math.max(280, chartWidth * 0.75);
+  const topSpace = titleSpace + legendSpace;
+  const availableTop = topSpace + LEGEND_LINE_HEIGHT / 2;
+  const availableHeight = Math.max(120, chartHeight - availableTop - 8);
+  const centerY = availableTop + availableHeight / 2;
+  const radius = Math.min(availableHeight, chartWidth - 24) / 2 * 0.92;
   return series.map((item) => {
     if (!item || typeof item !== "object") return item;
-    if (item.type !== "pie") return item;
-    return { ...item, center: item.center ?? ["50%", "55%"] };
+    if (item.type !== "pie" && item.type !== "radar") return item;
+    return {
+      ...item,
+      center: item.center ?? ["50%", `${Math.round(centerY / chartHeight * 100)}%`],
+      ...(item.type === "pie" ? { radius: item.radius ?? `${Math.round(radius)}px` } : {}),
+    };
   });
 }
 
@@ -408,11 +453,13 @@ function normalizeOption(
   const sourceSeries = Array.isArray(option.series) ? option.series : [];
   const sourceXAxes = toArray(option.xAxis);
   const sourceYAxes = toArray(option.yAxis);
-  const categoryWidth = resolveCategoryWidth(layout);
+  const categoryWidth = resolveChartCategoryWidth(layout, sourceSeries);
   const xAxes = sourceXAxes.map(axis =>
     applyAxisTheme(normalizeCategoryAxis(axis, categoryWidth), textColor, lineColor));
   const yAxes = sourceYAxes.map(axis => applyAxisTheme(normalizeCategoryAxis(axis), textColor, lineColor));
-  const series = centerPolarSeries(normalizeSeries(sourceSeries, textColor));
+  const titleSpace = titleHeight(option.title);
+  const legendSpace = legendHeight(option.legend, sourceSeries, width);
+  const series = centerPolarSeries(normalizeSeries(sourceSeries, textColor), titleSpace, legendSpace, width);
 
   const next: Record<string, any> = {
     ...option,
@@ -424,7 +471,6 @@ function normalizeOption(
     const title = normalizeTitle(option.title, textColor);
     next.title = Array.isArray(option.title) ? title : title[0];
   }
-  const titleSpace = titleHeight(option.title);
   if (option.legend) {
     const legend = normalizeLegend(option.legend, titleSpace, textColor);
     next.legend = Array.isArray(option.legend) ? legend : legend[0];
@@ -492,7 +538,7 @@ const chartMinWidth = computed(() => {
   const categories = Array.isArray(axis?.data) ? axis.data : [];
   if (!categories.length) return undefined;
 
-  const categoryWidth = resolveCategoryWidth(chartLayout.value);
+  const categoryWidth = resolveChartCategoryWidth(chartLayout.value, option.series);
   const labelWidth = Number(axis?.axisLabel?.width) || categoryWidth;
   const labelWidths = categories.map((category: any) =>
     Math.min(labelWidth, longestLineWidth(textOf(category), axis.axisLabel)),

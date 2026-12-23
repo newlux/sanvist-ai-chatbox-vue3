@@ -11,7 +11,7 @@ import {
   renameConversation,
 } from "@/api/chat";
 import { stripEmergencyTags, stripReportStyleTags, stripRoleTags, stripVoiceStyleTags } from "@/utils/ai-stream";
-import { extractDifyHistoryBlocks } from "@/utils/ai-stream/dify";
+import { extractDifyHistoryBlocks, extractDifyHistoryEventBlocks } from "@/utils/ai-stream/dify";
 import { parseRepairCallbackSummary } from "@/utils/repair-callback";
 import { isPodcastSession } from "@/utils/session-scene";
 import { useUserStore } from "./user";
@@ -103,7 +103,7 @@ export function mapHistoryMessages(
     const callbackSummary = isAssistantCallback ? parseRepairCallbackSummary(userText) : null;
     const attachments = mapHistoryAttachments(pickHistoryFileList(item));
     // 标准 Dify answer 中可能内嵌 SANVIST/ASK/GUIDE 协议，按原顺序还原文本与富内容卡片。
-    const blocks = extractDifyHistoryBlocks(item?.answer)
+    const answerBlocks = extractDifyHistoryBlocks(item?.answer)
       // 历史正文里的 <OWNER>…</OWNER> 身份标签只剔源码、不切身份；
       // <VOICE_STYLE style="…"> 音色、<REPORT_STYLE style="…"> 播报风格同样只剔源码、不改当前配置：
       // 回看旧会话不该把当前音色 / 风格改回去；
@@ -126,13 +126,37 @@ export function mapHistoryMessages(
       .filter((block) => {
         if (options.hideNoviceVoice === false) return true;
         return !(useUserStore().operatorRole?.roleKey === "novice_operator" && block.type === "voice");
-      })
-      .map((block, index) => ({
-        id: `history-${messageId ?? "message"}-${block.type}-${index}`,
-        type: block.type,
-        payload: block.payload,
-        complete: true,
-      }));
+      });
+    /**
+     * 新版 /proxy/v1/messages 的图表不再写进 answer，而是放在 events 数组里按
+     * `event === "echarts"` 下发；这里按同一套顶层事件规则还原成 chart 块。
+     * 老会话可能 answer 标签与 events 同时带同一张图，按 option 内容去重。
+     */
+    const eventBlocks = extractDifyHistoryEventBlocks(item?.events, {
+      conversationId: sessionId ?? undefined,
+      messageId: messageId ?? undefined,
+    });
+    const chartKeys = new Set(
+      answerBlocks
+        .filter(block => block.type === "chart")
+        .map(block => JSON.stringify(block.payload?.option)),
+    );
+    const mergedBlocks = [
+      ...answerBlocks,
+      ...eventBlocks.filter((block) => {
+        if (block.type !== "chart") return true;
+        const key = JSON.stringify(block.payload?.option);
+        if (chartKeys.has(key)) return false;
+        chartKeys.add(key);
+        return true;
+      }),
+    ];
+    const blocks = mergedBlocks.map((block, index) => ({
+      id: `history-${messageId ?? "message"}-${block.type}-${index}`,
+      type: block.type,
+      payload: block.payload,
+      complete: true,
+    }));
     if (!isAssistantCallback && (userText || attachments.length)) {
       mapped.push({ role: "user", content: userText, attachments, sessionId, messageId });
     }

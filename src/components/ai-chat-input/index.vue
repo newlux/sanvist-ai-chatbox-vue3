@@ -103,14 +103,6 @@ watch(
   },
 );
 
-const textTextareaHeight = computed(() => {
-  const maxCharsPerLine = 15;
-  const lineCount = String(draft.value || "")
-    .split("\n")
-    .reduce((count, line) => count + Math.max(1, Math.ceil(line.length / maxCharsPerLine)), 0);
-  return `${Math.min(Math.max(lineCount, 1), 4) * 40}rpx`;
-});
-
 const {
   attachments,
   hasIncompleteAttachments,
@@ -674,6 +666,36 @@ function onTrySend() {
 
 const textTextareaRef = ref<unknown>(null);
 
+/**
+ * 文本框高度按真实内容测量：4 行以内随内容增高、不滚动；
+ * 超过 4 行封顶 160rpx（4 × 40rpx）并在框内滚动（滚动条由 CSS 隐藏）。
+ * 按字符数估算会因中英文宽度差异提前触发滚动，这里直接读原生 textarea 的 scrollHeight。
+ */
+const TEXTAREA_MIN_HEIGHT_PX = 20; // 40rpx = 1 行
+const TEXTAREA_MAX_HEIGHT_PX = 80; // 160rpx = 4 行
+const textareaContentHeight = ref(TEXTAREA_MIN_HEIGHT_PX);
+const textTextareaHeight = computed(() => `${Math.min(Math.max(textareaContentHeight.value, TEXTAREA_MIN_HEIGHT_PX), TEXTAREA_MAX_HEIGHT_PX)}px`);
+
+function syncTextareaHeight() {
+  const raw = textTextareaRef.value as unknown;
+  if (!raw || typeof HTMLElement === "undefined") return;
+  const host = raw instanceof HTMLElement ? raw : (raw as { $el?: unknown }).$el;
+  if (!(host instanceof HTMLElement)) return;
+  const inner = host.tagName === "TEXTAREA" ? host : host.querySelector("textarea");
+  if (!inner) return;
+  // 先把内层高度归零再读 scrollHeight，保证内容变少时高度也能跟着收回去
+  const prevHeight = inner.style.height;
+  inner.style.height = "0px";
+  const style = window.getComputedStyle(inner);
+  const padding = Number.parseFloat(style.paddingTop || "0") + Number.parseFloat(style.paddingBottom || "0");
+  textareaContentHeight.value = Math.max(0, inner.scrollHeight - padding);
+  inner.style.height = prevHeight;
+}
+
+watch([draft, inputMode], () => {
+  void nextTick(syncTextareaHeight);
+}, { flush: "post" });
+
 /** 同一处手势的去重窗口：按住已开录后，抬手时若还补发 tap 就不再开第二轮 */
 const VOICE_QUERY_START_DEDUPE_MS = 400;
 /** 按住判定阈值：短于它算「点击说话」，到点手指还按着才算「按住说话」 */
@@ -793,13 +815,6 @@ function onVoiceQueryRelease() {
    * 会落到录音条上（声纹区 / 发送键都是 `@tap` 提交），表现为「刚开录就结束、
    * 提示未识别到语音内容」。所以先吞掉这次补发的 click，再开录。
    */
-  suppressNextClick();
-  onVoiceQueryStartTap();
-}
-
-/** 文本态那颗声波图标：抬手即开录，同样要吞掉补发的 click，否则会点到录音条上 */
-function onVoiceIconRelease() {
-  if (!canEmitVoiceQueryStart()) return;
   suppressNextClick();
   onVoiceQueryStartTap();
 }
@@ -1193,10 +1208,7 @@ onBeforeUnmount(() => {
         <view
           v-else
           class="input-bar__text-field"
-          :class="{
-            'input-bar__text-field--with-wave': duplexEnabled,
-            'input-bar__text-field--padding': attachmentDisabled || voice.isRecognizing,
-          }"
+          :class="{ 'input-bar__text-field--padding': attachmentDisabled || voice.isRecognizing }"
         >
           <textarea
             ref="textTextareaRef"
@@ -1217,20 +1229,6 @@ onBeforeUnmount(() => {
             @focus="onTextareaFocus"
             @blur="onTextareaBlur"
           />
-          <!-- 声波图标：文本态也当「点击说话」用 —— 点一下直接开一轮语音提问，
-               pointerup 是 click 在某些 WebView 里被吞掉时的兜底，400ms 去重保证只开一轮 -->
-          <view
-            v-if="duplexEnabled"
-            class="input-bar__wave-chip"
-            role="button"
-            :aria-label="t('welcome-tap-to-speak')"
-            @tap.stop.prevent="onVoiceQueryStartTap"
-            @pointerup.stop="onVoiceIconRelease"
-            @keydown.enter.stop.prevent="onVoiceQueryStartTap"
-            @keydown.space.stop.prevent="onVoiceQueryStartTap"
-          >
-            <image :src="waveIconIdle" mode="aspectFit" aria-hidden="true" />
-          </view>
         </view>
 
         <view
@@ -2079,22 +2077,41 @@ onBeforeUnmount(() => {
   padding-left: 20rpx;
 }
 
+/* 最多展示 4 行（4 × 40rpx），超过后框内滚动且不显示滚动条 */
 .input-bar__textarea {
   width: 100%;
   min-height: 40rpx;
-  max-height: 176rpx;
+  max-height: 160rpx;
   overflow-y: auto;
   line-height: 40rpx;
-  font-size: 28rpx; // 1p4x
-  color: #1a1a1a;
+  font-size: 28rpx; // 14px
+  color: #ffffff;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
   background: transparent;
   box-sizing: border-box;
 }
 
-/* 「请输入内容」占位：压在这条蓝色渐变上，浅色也用纯白 #FFFFFF（原来是 #BABABA）；
-   深色同值，见 .chat-input--dark 里的同一组规则 */
+/* uni H5 的 <textarea> 是 uni-textarea 外壳 + 内层原生 textarea，
+   滚动条可能长在内层，外壳与内层一起隐藏，不影响滚动 */
+.input-bar__textarea::-webkit-scrollbar,
+.input-bar__textarea :deep(textarea)::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.input-bar__textarea :deep(textarea) {
+  height: 100%;
+  box-sizing: border-box;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+/* 「请输入内容」占位：与输入文字同字号（14px → 28rpx）同色 #FFFFFF，
+   换行展示时与胶囊底色（#0D0D0D30 叠蓝色渐变）保持一致；深色同值 */
 .input-bar__placeholder {
-  font-size: 24rpx;
+  font-size: 28rpx;
   color: #ffffff;
 }
 
@@ -2259,7 +2276,7 @@ onBeforeUnmount(() => {
 
 /* ==========================================================================
    文本态输入栏（设计稿：灰色胶囊 + 右侧切换）
-   - 无文字：胶囊右侧是深色声波（切到语音）
+   - 无文字：胶囊右侧是麦克风图标（切到语音）
    - 有文字：胶囊右侧是黑圆上箭头（发送）
    只在 .input-bar--plain 下生效，生成中 / 语音态维持原样。
    换算：1px = 2rpx。胶囊高 44、加号 44（与首次一致）、切换图标 20（同语音态键盘图标）、
@@ -2296,7 +2313,7 @@ onBeforeUnmount(() => {
    右侧留出切换钮的位置（钮画在胶囊内部，不再单独占一列） */
 .chat-input .input-bar--plain .input-bar__text-field {
   min-height: 88rpx;
-  padding: 0 130rpx 0 32rpx;
+  padding: 20rpx 130rpx 20rpx 32rpx;
   border-radius: 44rpx;
   background: #0d0d0d30;
   box-sizing: border-box;
@@ -2320,7 +2337,7 @@ onBeforeUnmount(() => {
 
 .input-bar.input-bar--text:not(.input-bar--plain) .input-bar__text-field {
   min-height: 88rpx;
-  padding: 0 32rpx;
+  padding: 20rpx 32rpx;
   border-radius: 44rpx;
   background: #0d0d0d30; // 与 plain 态胶囊同一档
   box-sizing: border-box;
@@ -2334,21 +2351,21 @@ onBeforeUnmount(() => {
   margin: 0;
 }
 
-/* 与语音胶囊共用声波位置，为按钮和文字之间留出空隙。 */
-.chat-input .input-bar .input-bar__text-field--with-wave {
-  position: relative;
-  padding-right: 120rpx;
+/* 双工文字态胶囊内不再放声波图标（声波只保留在「点击说话」语音态），
+   右侧不再需要预留 120rpx，与左内边距对齐即可 */
+.chat-input .input-bar--duplex .input-bar__text-field {
+  padding-right: 32rpx;
 }
 
 .chat-input .input-bar--plain .input-bar__textarea {
   font-size: 28rpx; // 14px，与首次输入文字一致
   line-height: 40rpx;
-  color: #0d0d0d;
+  color: #ffffff;
 }
 
 .chat-input .input-bar--plain .input-bar__placeholder {
   font-size: 28rpx;
-  color: #ffffff; // 与普通态同色，只有字号不同
+  color: #ffffff; // 与输入文字同字号同色
 }
 
 /* 右侧切换钮：画在灰色胶囊内部右侧，不额外占列

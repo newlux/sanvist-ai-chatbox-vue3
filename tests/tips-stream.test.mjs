@@ -85,13 +85,13 @@ test('各条 TIPS 保留自己的处理状态，正式回复清除提示和附�
 
 test('正式引导卡到达时清除临时提示和处理状态，保留设备选项', async () => {
   const normalize = createDifyEventNormalizer();
-  const component = { scene: 'guide', type: 'lead', data: { text: '请选择设备', options: ['设备 A'] } };
   async function* source() {
     yield { result: { event: 'status', data: { node: '返回固定作业引导卡', message: '返回固定作业引导卡' } } };
     yield { result: { event: 'tips', text: '交给我就行了。' } };
-    for (const result of normalize({
-      ...references, event: 'message', answer: `<COMPONENT>${JSON.stringify(component)}</COMPONENT>`,
-    })) {
+    const leadEvents = normalize({
+      ...references, event: 'lead', data: { text: '请选择设备', options: ['设备 A'] },
+    });
+    for (const result of Array.isArray(leadEvents) ? leadEvents : [leadEvents]) {
       yield { result };
     }
     yield { result: { event: 'tips', text: '迟到的提示' } };
@@ -116,17 +116,14 @@ test('工作流收尾重放时移除所有临时提示，只留正式正文', ()
 
 test('英文引导卡正文中的双语提示在实时和历史回答中都被剥离', () => {
   const stream = turn();
-  const answer = `<COMPONENT>${JSON.stringify({
-    scene: 'guide',
-    type: 'lead',
-    data: {
-      text: '<TIPS>我来看看。</TIPS>\n<tips>Checking.</tips>\nI have switched to beginner mode.',
-      options: ['How do I extend the outriggers?'],
-    },
-  })}</COMPONENT>`;
+  const leadData = {
+    text: '<TIPS>我来看看。</TIPS>\n<tips>Checking.</tips>\nI have switched to beginner mode.',
+    options: ['How do I extend the outriggers?'],
+  };
+  const answer = `<COMPONENT>${JSON.stringify({ scene: 'guide', type: 'lead', data: leadData })}</COMPONENT>`;
   stream.message('<TIPS>正在处理</TIPS>');
-  const events = stream.message(answer);
-  assert.equal(events[0].data.text, 'I have switched to beginner mode.');
+  const events = stream.receive({ event: 'lead', data: leadData });
+  assert.equal(events.data.text, 'I have switched to beginner mode.');
   assert.deepEqual(stream.displayed, [['guide-lead', undefined]]);
   assert.deepEqual(extractDifyHistoryBlocks(answer), [{
     type: 'guide-lead',
