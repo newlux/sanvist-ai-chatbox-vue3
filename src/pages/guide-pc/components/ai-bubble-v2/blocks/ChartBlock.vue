@@ -181,14 +181,23 @@ function normalizeSeries(series: any[], textColor: string) {
   });
 }
 
-function titleHeight(title: any) {
+/** 长标题按可用宽度换行后的实际行数，避免居中时左右两端超出画布被裁掉 */
+function wrappedLineCount(text: string, textStyle: Record<string, any>, maxWidth: number) {
+  return String(text || "")
+    .split("\n")
+    .reduce((count, line) => count + Math.max(1, Math.ceil(longestLineWidth(line, textStyle) / maxWidth)), 0);
+}
+
+function titleHeight(title: any, chartWidth = 320) {
+  const availableWidth = Math.max(80, chartWidth - 24);
   return toArray(title).reduce((height, item) => {
     if (item?.show === false || !String(item?.text || "").trim()) return height;
     const textStyle = { fontSize: DEFAULT_FONT_SIZE + 2, ...item?.textStyle };
     const subtextStyle = { fontSize: DEFAULT_FONT_SIZE, ...item?.subtextStyle };
-    const titleLines = String(item.text).split("\n").length;
+    const widthLimit = Number(item?.width) || availableWidth;
+    const titleLines = wrappedLineCount(item.text, textStyle, widthLimit);
     const subtext = String(item?.subtext || "").trim();
-    const subtextLines = subtext ? subtext.split("\n").length : 0;
+    const subtextLines = subtext ? wrappedLineCount(subtext, subtextStyle, widthLimit) : 0;
     return height + titleLines * (Number(textStyle.lineHeight) || Number(textStyle.fontSize) * 1.4)
       + subtextLines * (Number(subtextStyle.lineHeight) || Number(subtextStyle.fontSize) * 1.4)
       + TITLE_VERTICAL_PADDING;
@@ -213,22 +222,28 @@ function legendHeight(legend: any, series: any[], chartWidth: number) {
   }, 0);
 }
 
-function normalizeTitle(title: any, textColor: string) {
+function normalizeTitle(title: any, textColor: string, chartWidth = 320) {
   return toArray(title).map(item => ({
     ...item,
     left: item?.left ?? "center",
     top: 0,
+    /**
+     * ECharts 的 overflow:"break" 只有在设置 width 时才会换行。
+     * 不设 width 时长标题（「已核实设备合计 · 里程 · 2026-12-14 ~ 2026-12-20 · 7/7」）
+     * 居中绘制会左右两端同时超出画布被裁切；补上画布宽度后自动换行完整显示。
+     */
+    width: item?.width ?? Math.max(80, chartWidth - 24),
     textStyle: {
       fontSize: DEFAULT_FONT_SIZE + 2,
       fontWeight: 600,
-      overflow: "break",
       ...item?.textStyle,
+      overflow: "breakAll",
       color: textColor,
     },
     subtextStyle: {
       fontSize: DEFAULT_FONT_SIZE,
-      overflow: "break",
       ...item?.subtextStyle,
+      overflow: "breakAll",
       color: textColor,
     },
   }));
@@ -272,7 +287,7 @@ function normalizeCategoryAxis(axis: any, categoryWidth?: number) {
 
   const axisLabel = axis.axisLabel || {};
   const fontSize = Number(axisLabel.fontSize) || DEFAULT_FONT_SIZE;
-  const labelWidth = categoryWidth ? Math.max(48, categoryWidth - 16) : axisLabel.width;
+  const labelWidth = categoryWidth ? Math.max(48, categoryWidth - 16) : undefined;
 
   return {
     ...axis,
@@ -281,7 +296,9 @@ function normalizeCategoryAxis(axis: any, categoryWidth?: number) {
       hideOverlap: false,
       lineHeight: Math.ceil(fontSize * 1.35),
       ...axisLabel,
-      ...(labelWidth ? { width: labelWidth } : {}),
+      // 横向条形图的 Y 类目轴不设 width：交给 containLabel 按真实文本自动留白，
+      // 避免后端过窄的 width 把设备名左右裁掉；无 width 时 overflow 不会生效。
+      ...(labelWidth ? { width: labelWidth } : { width: undefined }),
       /**
        * 类目名**单行截断**：超宽的就用省略号收尾，不再折成两三行。
        * 折行会把轴标签区顶得很高、把柱子压扁，长设备名（「临港吊车02（CC0350CG0023）」这类）
@@ -383,7 +400,7 @@ function axisBottomSpace(axis: any) {
 }
 
 function resolveTopSpace(option: any, xAxes: any[], yAxes: any[], series: any[], chartWidth: number) {
-  const titleSpace = titleHeight(option.title);
+  const titleSpace = titleHeight(option.title, chartWidth);
   const legendSpace = legendHeight(option.legend, series, chartWidth);
   const hasYAxisName = yAxes.some(axis => String(axis?.name || "").trim());
   const topAxes = xAxes.filter(axis => axis?.position === "top");
@@ -470,7 +487,7 @@ function normalizeOption(
   const xAxes = sourceXAxes.map(axis =>
     applyAxisTheme(normalizeCategoryAxis(axis, categoryWidth), textColor, lineColor));
   const yAxes = sourceYAxes.map(axis => applyAxisTheme(normalizeCategoryAxis(axis), textColor, lineColor));
-  const titleSpace = titleHeight(option.title);
+  const titleSpace = titleHeight(option.title, width);
   const legendSpace = legendHeight(option.legend, sourceSeries, width);
   const series = centerPolarSeries(
     normalizeSeries(sourceSeries, textColor),
@@ -487,7 +504,7 @@ function normalizeOption(
   };
 
   if (option.title) {
-    const title = normalizeTitle(option.title, textColor);
+    const title = normalizeTitle(option.title, textColor, width);
     next.title = Array.isArray(option.title) ? title : title[0];
   }
   if (option.legend) {
@@ -557,7 +574,7 @@ const polarMinHeight = computed(() => {
   const option = props.option as Record<string, any> | null;
   const series = Array.isArray(option?.series) ? option.series : [];
   if (!series.some(item => item?.type === "pie" || item?.type === "radar")) return undefined;
-  const needed = titleHeight(option?.title)
+  const needed = titleHeight(option?.title, chartWidth.value)
     + legendHeight(option?.legend, series, chartWidth.value)
     + POLAR_LEGEND_GAP
     + POLAR_MIN_DIAMETER

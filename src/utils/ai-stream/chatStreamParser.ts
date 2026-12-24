@@ -107,7 +107,7 @@ function upsertImageBlocks(
   blocks: AiBlock[],
   id: string,
   items: unknown[],
-  fallbackIndex: number,
+  _fallbackIndex: number,
 ): AiBlock[] {
   const index = blocks.findIndex(block => block.id === id);
   if (index < 0) {
@@ -120,7 +120,10 @@ function upsertImageBlocks(
   const merged = [...existingItems];
   for (const item of items) {
     const chunkId = String((item as Record<string, unknown> | undefined)?.chunk_id || "").trim();
-    const already = merged.some(it => String((it as Record<string, unknown> | undefined)?.chunk_id || "").trim() === chunkId);
+    // 只有带 chunk_id 的图才做去重；没有 chunk_id 时不能按空串误判为重复而丢图
+    const already = chunkId && merged.some(
+      it => String((it as Record<string, unknown> | undefined)?.chunk_id || "").trim() === chunkId,
+    );
     if (!already) merged.push(item);
   }
   const nextBlocks = [...blocks];
@@ -169,8 +172,42 @@ export function buildInitialBlocks(): AiBlock[] {
 }
 
 const FINAL_REPLY_BLOCK_TYPES = new Set<AiBlockType>([
-  "answer", "guide-lead", "guide-step", "guide-check", "guide-suggestion",
-  "ask-slot", "table", "chart", "gantt", "assistant-navigation", "image", "video", "voice",
+  "answer",
+  "guide-lead",
+  "guide-step",
+  "guide-check",
+  "guide-suggestion",
+  "ask-slot",
+  "table",
+  "chart",
+  "gantt",
+  "assistant-navigation",
+  "image",
+  "video",
+  "voice",
+]);
+
+/**
+ * 顶层 event 直接下发的富内容卡片类型。
+ * `answer_layout` 只能从 `outputs.answer` 的标签快照重建正文顺序，新协议下这些卡片
+ * 不再写进标签，重建后需要按 id / payload 比对补回，避免把顶层事件产出的卡片抹掉。
+ */
+const TOP_LEVEL_CARD_BLOCK_TYPES = new Set<AiBlockType>([
+  "chart",
+  "table",
+  "gantt",
+  "metric",
+  "image",
+  "video",
+  "source",
+  "suggestion",
+  "guide-suggestion",
+  "guide-step",
+  "guide-check",
+  "guide-lead",
+  "ask-slot",
+  "assistant-navigation",
+  "voice",
 ]);
 
 function hasFinalReply(blocks: AiBlock[]) {
@@ -440,9 +477,16 @@ function reduceEventToBlocks(
         }
         return { ...block, payload: { ...block.payload, replayed: true } };
       });
+      // 顶层 event（image / video / echarts / source 等）没有写进 outputs.answer 标签，
+      // 从空 blocks 重折叠时会被漏掉；重放序列里没有的卡片按原顺序补回，避免视频/图片消失。
+      const rebuiltIds = new Set(marked.map(block => block.id));
+      const rebuiltKeys = new Set(marked.map(block => payloadKey(block.payload)));
+      const preservedCards = blocks.filter(block => TOP_LEVEL_CARD_BLOCK_TYPES.has(block.type)
+        && !rebuiltIds.has(block.id)
+        && !rebuiltKeys.has(payloadKey(block.payload)));
       return {
         ...base,
-        blocks: marked,
+        blocks: preservedCards.length ? [...marked, ...preservedCards] : marked,
         receivedContent: true,
         ...(assistantScene ? { assistantScene } : {}),
         ...(languageSwitch ? { languageSwitch } : {}),
@@ -630,8 +674,21 @@ function reduceEventToBlocks(
       };
     }
     case "image": {
-      const imageIndex = blocks.filter(block => block.type === "image").length;
       const items = Array.isArray(event.data?.items) ? event.data.items : [];
+      const lastBlock = blocks[blocks.length - 1];
+      /**
+       * 顶层 `event=image` 可能逐张下发。与老标签路径「相邻 image 块之间无正文时合并成
+       * 一个连续轮播」保持一致：当前块序列末尾就是图片块说明中间没有正文，直接并进去；
+       * 已有相同 chunk_id 由 upsertImageBlocks 去重。
+       */
+      if (lastBlock?.type === "image") {
+        return {
+          ...base,
+          blocks: upsertImageBlocks(blocks, lastBlock.id, items, 0),
+          receivedContent: true,
+        };
+      }
+      const imageIndex = blocks.filter(block => block.type === "image").length;
       /**
        * 图片块的稳定 id 只按「首张图的 chunk_id」生成，而不是用全部 chunk_id 拼一串。
        *

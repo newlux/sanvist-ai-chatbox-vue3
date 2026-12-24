@@ -250,6 +250,33 @@ test('顶层 event=step 展开成步骤卡 + 每步详情卡，老标签不再�
   const historyTypes = extractDifyHistoryBlocks(historyAnswer).map(block => block.type);
   assert.deepEqual(historyTypes, ['guide-step', 'guide-check', 'guide-check']);
 });
+test('顶层 event=image 归一成 image 块，相邻图片合并，老标签不再产出', () => {
+  const normalize = createDifyEventNormalizer();
+  const imageData = { items: [{ chunk_id: 'fig-1', url: 'https://example.com/1.png', caption: '图1' }] };
+  const event = normalize({
+    event: 'image', conversation_id: 'session-1', message_id: 'message-1', data: imageData,
+  });
+  assert.equal(event.event, 'image');
+  assert.deepEqual(event.data.items, imageData.items);
+  let blocks = applyEventToBlocks([], event).blocks;
+  assert.equal(blocks[0].type, 'image');
+  assert.equal(blocks.length, 1);
+  // 第二张图按首张 chunk_id 合并进同一轮播块，不重复新建
+  const second = normalize({
+    event: 'image',
+    data: { items: [{ chunk_id: 'fig-2', url: 'https://example.com/2.png' }] },
+  });
+  assert.equal(second.event, 'image');
+  blocks = applyEventToBlocks(blocks, second).blocks;
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].payload.items.length, 2);
+  // 无有效 url 不产出空卡片
+  assert.equal(normalize({ event: 'image', conversation_id: 's', message_id: 'm', data: { items: [{}] } }), null);
+  // 老标签在流式阶段不再产出
+  assert.equal(parse({ scene: 'guide', type: 'image', data: imageData }).some(item => item.event === 'image'), false);
+  // 历史消息仍还原老标签
+  assert.equal(extractDifyHistoryBlocks(`<COMPONENT>${JSON.stringify({ scene: 'guide', type: 'image', data: imageData })}</COMPONENT>`)[0].type, 'image');
+});
 test('顶层 event=video 归一成 video 块，老标签不再产出', () => {
   const normalize = createDifyEventNormalizer();
   const videoData = { url: 'https://example.com/v.mp4', title: '操作演示' };
@@ -261,6 +288,10 @@ test('顶层 event=video 归一成 video 块，老标签不再产出', () => {
   assert.equal(event.data.title, '操作演示');
   const snapshot = applyEventToBlocks([], event);
   assert.equal(snapshot.blocks[0].type, 'video');
+  // 不带 conversation_id / message_id 的独立视频事件同样能落块
+  const noRefs = normalize({ event: 'video', data: videoData });
+  assert.equal(noRefs.event, 'video');
+  assert.equal(applyEventToBlocks([], noRefs).blocks[0].type, 'video');
   // 无 url 不产出空卡片
   assert.equal(normalize({ event: 'video', conversation_id: 's', message_id: 'm', data: {} }), null);
   // 老标签在流式阶段不再产出
@@ -459,6 +490,7 @@ test('历史 events 按顶层 event 还原所有由标签迁移的卡片，瞬�
     { event: 'qrcode', data: { text: '扫码', content: 'https://example.com' } },
     { event: 'message', answer: '正文由 answer 负责' },
     { event: 'echarts', data: JSON.stringify(option) },
+    { event: 'image', data: { items: [{ chunk_id: 'fig-1', url: 'https://example.com/1.png' }] } },
     { event: 'slot', data: { slot_name: 'response_language', selection: 'single', options: [{ label: '中文', value: 'zh' }] } },
     { event: 'ask', data: { options: [{ label: '继续', value: 'yes' }], input: { placeholder: '补充说明' } } },
     { event: 'source', data: { evidence: [{ url: 'https://example.com/doc', title: '手册' }] } },
@@ -469,16 +501,17 @@ test('历史 events 按顶层 event 还原所有由标签迁移的卡片，瞬�
   ];
   const blocks = extractDifyHistoryEventBlocks(events, refs);
   assert.deepEqual(blocks.map(block => block.type), [
-    'chart', 'ask-slot', 'ask-slot', 'source', 'suggestion', 'video', 'guide-lead', 'guide-step', 'guide-check',
+    'chart', 'image', 'ask-slot', 'ask-slot', 'source', 'suggestion', 'video', 'guide-lead', 'guide-step', 'guide-check',
   ]);
   assert.deepEqual(blocks[0].payload.option, option);
-  assert.equal(blocks[1].payload.slot_name, 'response_language');
-  assert.equal(blocks[2].payload.input.placeholder, '补充说明');
-  assert.equal(blocks[3].payload.evidence[0].url, 'https://example.com/doc');
-  assert.equal(blocks[5].payload.url, 'https://example.com/v.mp4');
-  assert.equal(blocks[6].payload.text, '请选择设备');
-  assert.equal(blocks[7].payload.auto_open, true);
-  assert.equal(blocks[8].payload.step_id, 's1');
+  assert.equal(blocks[1].payload.items[0].url, 'https://example.com/1.png');
+  assert.equal(blocks[2].payload.slot_name, 'response_language');
+  assert.equal(blocks[3].payload.input.placeholder, '补充说明');
+  assert.equal(blocks[4].payload.evidence[0].url, 'https://example.com/doc');
+  assert.equal(blocks[6].payload.url, 'https://example.com/v.mp4');
+  assert.equal(blocks[7].payload.text, '请选择设备');
+  assert.equal(blocks[8].payload.auto_open, true);
+  assert.equal(blocks[9].payload.step_id, 's1');
   // 多轮追问（guide-suggestion）也能从 events 还原
   const guideSuggestion = extractDifyHistoryEventBlocks([{
     event: 'suggestion',

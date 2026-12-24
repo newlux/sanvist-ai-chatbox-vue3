@@ -269,6 +269,16 @@ function normalizeGuideSuggestionData(data: Record<string, unknown>) {
 }
 
 /**
+ * 图片卡归一化：items 里必须有 url，其余逻辑与老 `<COMPONENT scene=guide type=image>` 标签一致。
+ * 不再 slice(0, 2)：多张图由 GuideImageBlock 轮播卡片完整展示。
+ * 顶层 event=image 与历史标签都走这里，保证 payload 形状一致。
+ */
+function normalizeImageData(data: Record<string, unknown>) {
+  const items = Array.isArray(data.items) ? data.items.filter(item => asRecord(item)?.url) : [];
+  return items.length ? { items } : null;
+}
+
+/**
  * 视频卡归一化：必须有 url，其余字段原样透传。
  * 顶层 event=video 与历史标签都走这里，保证 payload 形状一致。
  */
@@ -351,10 +361,8 @@ function parseGuideBlock(value: Record<string, unknown> | null): { type: GuideBl
   const type = String(value?.type || "").toLowerCase();
   const data = asRecord(value?.data) || {};
   if (type === "image") {
-    // 不再 slice(0, 2)：图片块内的多张图由 GuideImageBlock 轮播卡片完整展示
-    // （单图走简单样式，多图走 swiper 圆点轮播），截断会导致 >2 张的块显示不全
-    const items = Array.isArray(data.items) ? data.items.filter(item => asRecord(item)?.url) : [];
-    return items.length ? { type: "image", payload: { items } } : null;
+    const payload = normalizeImageData(data);
+    return payload ? { type: "image", payload } : null;
   }
   if (type === "video") {
     const payload = normalizeVideoData(data);
@@ -823,9 +831,9 @@ export function extractDifyHistoryBlocks(value: unknown): DifyHistoryBlockData[]
 /**
  * 历史 `events` 中由老正文标签迁移到顶层 `event` 的事件类型。
  * 与实时 `/v1/chat-messages` 保持同一套判定，历史回看时按同样口径还原卡片：
- * echarts（图表）、step（步骤卡 + 详情卡）、video（视频卡）、lead（开场引导卡）、
+ * echarts（图表）、image（图片）、step（步骤卡 + 详情卡）、video（视频卡）、lead（开场引导卡）、
  * slot / ask（选择框与追问输入）、source（来源引用）、suggestion（推荐追问）。
- * 其余仍走正文标签的卡片（image / table / gantt 等）若也出现在 events 中一并兼容。
+ * 其余仍走正文标签的卡片（table / gantt 等）若也出现在 events 中一并兼容。
  */
 const HISTORY_CARD_EVENTS = new Set([
   "echarts",
@@ -1032,17 +1040,11 @@ export function createDifyEventNormalizer() {
   ): ChatStreamEvent[] {
     const events: ChatStreamEvent[] = [];
     let shouldReplace = replaceFirstAnswer;
-    /**
-     * 相邻 image 块之间是否夹了正文。正文即使被 skipAnswers 跳过（workflow_finished 重放时
-     * 正文早已流式给过），也仍算「两个图片块之间隔了文字」——不能据此把它们并成一个轮播。
-     */
-    let answerBetweenImages = false;
     const appendAnswer = (content: unknown, replace = false) => {
       const answer = String(content || "");
       if (!answer) return;
       // 自定义事件包尾通常会带一个协议换行符；它不是回答内容，不能创建空 answer block。
       if ((receivedSanvistEvent || (receivedTips && !receivedAnswer)) && !answer.trim()) return;
-      if (answer.trim()) answerBetweenImages = true;
       if (skipAnswers) return;
       events.push({
         event: "message",
@@ -1075,42 +1077,19 @@ export function createDifyEventNormalizer() {
         events.push({ event: "guide_check", ...references, data: guideBlock.payload });
         return;
       }
-      // 合并相邻图片块：连续两个 image COMPONENT 之间**无正文**时，合并成一个连续轮播
-      // （items 追加）。数据里「7.关重结构件」下的图4-80/81 与 图4-82/83 就是这种相邻块，
-      // 若不合并会渲染成两个独立的 2 张轮播卡片。
-      //
-      // 关键：不能只看「上一个事件是不是 image」——workflow_finished 重放时正文被 skipAnswers
-      // 跳过（不产生 message 事件），两个 image 在事件流里看似相邻，但最终答案里其实隔了正文
-      // （如「第3点后一张图」「第5点后一张图」，中间夹着第4、5点文字），把它们并成一个轮播
-      // 会让页面出现「切一下看到后一页的图」的错误。所以必须同时确认两个 image 之间没有正文。
-      if (guideBlock.type === "image") {
-        const prev = events[events.length - 1];
-        const prevItems = Array.isArray((prev?.data as Record<string, unknown> | undefined)?.items)
-          ? (prev?.data as Record<string, unknown>).items as unknown[]
-          : [];
-        const canMerge = !answerBetweenImages
-          && prev?.event === "image"
-          && prevItems.length > 0
-          && Array.isArray(guideBlock.payload.items);
-        if (canMerge) {
-          prevItems.push(...guideBlock.payload.items as unknown[]);
-          receivedSanvistEvent = true;
-          return;
-        }
-        answerBetweenImages = false; // 新起一段图片区间，后续正文会重新标记
-      }
       events.push({ event: guideBlock.type, ...references, data: guideBlock.payload });
     };
 
     /**
      * 标签解析出的 GUIDE 卡片统一入口：已被顶层 event 接管的类型在展开前就整卡丢弃，
      * 避免 step 展开出的 guide-check 详情卡从标签路径漏出（顶层 event=step 会自己展开一遍）。
-     * source / suggestion / guide-suggestion 也走这里，老标签只吞源码、不再产出事件；
+     * image / source / suggestion / guide-suggestion / video 也走这里，老标签只吞源码、不再产出事件；
      * 历史消息解析（extractDifyHistoryBlocks）仍保留老标签兼容。
      */
     const appendGuideBlock = (guideBlock: { type: GuideBlockType; payload: Record<string, unknown> }) => {
-      if (guideBlock.type === "source" || guideBlock.type === "suggestion" || guideBlock.type === "guide-suggestion"
-        || guideBlock.type === "guide-step" || guideBlock.type === "guide-lead" || guideBlock.type === "video") {
+      if (guideBlock.type === "image" || guideBlock.type === "source" || guideBlock.type === "suggestion"
+        || guideBlock.type === "guide-suggestion" || guideBlock.type === "guide-step"
+        || guideBlock.type === "guide-lead" || guideBlock.type === "video") {
         return;
       }
       expandStepBlocks(guideBlock).forEach(item => appendGuideEvent(item));
@@ -1367,6 +1346,33 @@ export function createDifyEventNormalizer() {
       return { event: "emergency", ...getReferences(data), data: {} };
     }
 
+    /**
+     * 图片卡：新版 /chat-messages 用顶层 `event=image` 直接下发，`data.items[]`
+     * 与老 `<COMPONENT scene=guide type=image>` 标签同一套归一化规则；
+     * 相邻图片合并 / 去重仍由 chatStreamParser 的 upsertImageBlocks 处理。
+     * 放在会话引用校验之前：卡片事件可能单独下发、不带 conversation_id / message_id。
+     * 老标签只吞源码、不再产出事件；历史消息解析（extractDifyHistoryBlocks）仍保留标签兼容。
+     */
+    if (event === "image") {
+      const detail = asRecord(data.data) || data;
+      const payload = normalizeImageData(detail);
+      if (!payload) return null;
+      return { event: "image", ...getReferences(data), data: payload };
+    }
+
+    /**
+     * 视频卡：新版 /chat-messages 用顶层 `event=video` 直接下发，`data.url` 必填，
+     * 其余字段原样透传；与老 `<COMPONENT scene=guide type=video>` 标签同一套归一化规则。
+     * 放在会话引用校验之前：视频事件可能单独下发、不带 conversation_id / message_id，
+     * 否则会被引用校验直接丢掉，出现「接口有 event=video 但页面不展示」。
+     */
+    if (event === "video") {
+      const detail = asRecord(data.data) || data;
+      const payload = normalizeVideoData(detail);
+      if (!payload) return null;
+      return { event: "video", ...getReferences(data), data: payload };
+    }
+
     const { conversationId, messageId, taskId } = getReferences(data);
     if (conversationId == null || messageId == null) return null;
 
@@ -1388,17 +1394,6 @@ export function createDifyEventNormalizer() {
         }
         return { event: "guide_check", ...refs, data: item.payload };
       });
-    }
-
-    /**
-     * 视频卡：新版 /chat-messages 用顶层 `event=video` 直接下发，`data.url` 必填，
-     * 其余字段原样透传；与老 `<COMPONENT scene=guide type=video>` 标签同一套归一化规则。
-     */
-    if (event === "video") {
-      const detail = asRecord(data.data) || data;
-      const payload = normalizeVideoData(detail);
-      if (!payload) return null;
-      return { event: "video", conversationId, messageId, taskId, data: payload };
     }
 
     /**
