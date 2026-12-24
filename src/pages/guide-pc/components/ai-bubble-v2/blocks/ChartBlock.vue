@@ -31,6 +31,7 @@ const chartRoot = ref<unknown>(null);
 useVerticalScrollGesture(chartRoot);
 const chartEl = ref<unknown>(null);
 const chartWidth = ref(320);
+const chartHeight = ref(280);
 const failed = ref(false);
 
 let chart: EChartsType | null = null;
@@ -54,11 +55,13 @@ const DEFAULT_GRID_SIDE = 8;
 const DEFAULT_GRID_TOP = 12;
 const DEFAULT_GRID_BOTTOM = 24;
 const DEFAULT_AXIS_NAME_GAP = 24;
-const TITLE_VERTICAL_PADDING = 8;
-const LEGEND_LINE_HEIGHT = 20;
-const LEGEND_ITEM_MIN_WIDTH = 64;
+const TITLE_VERTICAL_PADDING = 12;
+const LEGEND_LINE_HEIGHT = 24;
+const LEGEND_ITEM_MIN_WIDTH = 80;
+/** 饼图 / 雷达图：图例与图形之间的最小呼吸间距，以及图形最小可用直径 */
+const POLAR_LEGEND_GAP = 16;
+const POLAR_MIN_DIAMETER = 160;
 const AXIS_NAME_TOP_SPACE = 12;
-const EMBEDDED_MIN_HEIGHT = "280px";
 
 interface ChartLayout {
   minHeight?: string;
@@ -198,11 +201,15 @@ function legendHeight(legend: any, series: any[], chartWidth: number) {
     if (item?.show === false || !names.length) return height;
     const fontSize = Number(item?.textStyle?.fontSize) || DEFAULT_FONT_SIZE;
     const itemGap = Number(item?.itemGap) || 12;
+    const itemWidth = Number(item?.itemWidth) || 12;
+    // ECharts plain 图例每项 = 色块 + 色块与文字间距(itemGap) + 文字，再加项间 itemGap。
+    // 按偏保守的可用宽度估算行数，宁可多留一行高度，也不能让图例压到饼图上。
     const totalWidth = names.reduce((sum, name) => sum + Math.max(
       LEGEND_ITEM_MIN_WIDTH,
-      estimateTextWidth(name, fontSize) + 30,
+      estimateTextWidth(name, fontSize) + itemWidth + itemGap * 2 + 8,
     ), 0) + Math.max(0, names.length - 1) * itemGap;
-    return height + Math.max(1, Math.ceil(totalWidth / Math.max(chartWidth, LEGEND_ITEM_MIN_WIDTH))) * LEGEND_LINE_HEIGHT;
+    const usableWidth = Math.max(chartWidth - 24, LEGEND_ITEM_MIN_WIDTH);
+    return height + Math.max(1, Math.ceil(totalWidth / usableWidth)) * LEGEND_LINE_HEIGHT;
   }, 0);
 }
 
@@ -412,25 +419,30 @@ function createDefaultGrid(option: any, xAxes: any[], yAxes: any[], series: any[
 }
 
 /**
- * 饼图按上方标题 + 多行图例的实际高度动态定位，避免图例换行后压到环形图。
+ * 饼图 / 雷达图按上方标题 + 多行图例的实际高度动态定位，避免标题 / 图例换行后压到图形。
  * 图例改成 plain 全部展示后，设备多时可能占三四行；原来固定 center「50%, 55%」
- * 会让环形图顶到图例上。这里在剩余画布区域里居中并收紧半径，
+ * 会让环形图顶到图例上。这里按实测画布高度在剩余区域里居中并收紧半径，
  * 后端显式给了 center / radius 时仍尊重后端配置。
  */
-function centerPolarSeries(series: any[], titleSpace: number, legendSpace: number, chartWidth: number) {
-  // 与 .chart-block__canvas 的 min-height: 280px / aspect-ratio: 4 / 3 对齐
-  const chartHeight = Math.max(280, chartWidth * 0.75);
-  const topSpace = titleSpace + legendSpace;
-  const availableTop = topSpace + LEGEND_LINE_HEIGHT / 2;
-  const availableHeight = Math.max(120, chartHeight - availableTop - 8);
-  const centerY = availableTop + availableHeight / 2;
+function centerPolarSeries(
+  series: any[],
+  titleSpace: number,
+  legendSpace: number,
+  chartWidth: number,
+  chartHeight = 0,
+) {
+  // 画布高度以实测为准；未测量时回退到 CSS 的 min-height: 280px / aspect-ratio: 4 / 3
+  const height = Math.max(280, chartHeight || chartWidth * 0.75);
+  const topSpace = titleSpace + legendSpace + POLAR_LEGEND_GAP;
+  const availableHeight = Math.max(120, height - topSpace - 8);
+  const centerY = topSpace + availableHeight / 2;
   const radius = Math.min(availableHeight, chartWidth - 24) / 2 * 0.92;
   return series.map((item) => {
     if (!item || typeof item !== "object") return item;
     if (item.type !== "pie" && item.type !== "radar") return item;
     return {
       ...item,
-      center: item.center ?? ["50%", `${Math.round(centerY / chartHeight * 100)}%`],
+      center: item.center ?? ["50%", `${Math.round(centerY / height * 100)}%`],
       ...(item.type === "pie" ? { radius: item.radius ?? `${Math.round(radius)}px` } : {}),
     };
   });
@@ -447,6 +459,7 @@ function normalizeOption(
   width = 320,
   textColor = "#0d0d0d",
   lineColor = "#0d0d0d33",
+  height = 0,
 ) {
   if (!raw) return raw;
   const option = clone(toRaw(raw));
@@ -459,7 +472,13 @@ function normalizeOption(
   const yAxes = sourceYAxes.map(axis => applyAxisTheme(normalizeCategoryAxis(axis), textColor, lineColor));
   const titleSpace = titleHeight(option.title);
   const legendSpace = legendHeight(option.legend, sourceSeries, width);
-  const series = centerPolarSeries(normalizeSeries(sourceSeries, textColor), titleSpace, legendSpace, width);
+  const series = centerPolarSeries(
+    normalizeSeries(sourceSeries, textColor),
+    titleSpace,
+    legendSpace,
+    width,
+    height,
+  );
 
   const next: Record<string, any> = {
     ...option,
@@ -501,9 +520,12 @@ function normalizeOption(
   }
 
   if (option.radar) {
+    const canvasHeight = Math.max(280, height || width * 0.75);
+    const radarTop = titleSpace + legendSpace + POLAR_LEGEND_GAP;
+    const radarCenterY = `${Math.round((radarTop + Math.max(120, canvasHeight - radarTop - 8) / 2) / canvasHeight * 100)}%`;
     const radar = toArray(option.radar).map(item => ({
       ...item,
-      center: item?.center ?? ["50%", "55%"],
+      center: item?.center ?? ["50%", radarCenterY],
       axisName: {
         overflow: "break",
         ...item?.axisName,
@@ -518,10 +540,36 @@ function normalizeOption(
 
 const chartLayout = computed(() => props.layout as ChartLayout | null);
 const chartOption = computed(
-  () => normalizeOption(props.option, chartLayout.value, chartWidth.value, textColor.value, lineColor.value),
+  () => normalizeOption(
+    props.option,
+    chartLayout.value,
+    chartWidth.value,
+    textColor.value,
+    lineColor.value,
+    chartHeight.value,
+  ),
 );
+/**
+ * 饼图 / 雷达图图例多行时，按「标题 + 图例 + 呼吸间距 + 图形最小直径」撑高画布，
+ * 保证环形图既有足够空间，又不会向上顶到标题或图例。普通坐标系图表维持原高度。
+ */
+const polarMinHeight = computed(() => {
+  const option = props.option as Record<string, any> | null;
+  const series = Array.isArray(option?.series) ? option.series : [];
+  if (!series.some(item => item?.type === "pie" || item?.type === "radar")) return undefined;
+  const needed = titleHeight(option?.title)
+    + legendHeight(option?.legend, series, chartWidth.value)
+    + POLAR_LEGEND_GAP
+    + POLAR_MIN_DIAMETER
+    + 16;
+  return `${Math.ceil(Math.max(280, needed))}px`;
+});
 const chartMinHeight = computed(
-  () => chartLayout.value?.minHeight || (props.embedded ? EMBEDDED_MIN_HEIGHT : undefined),
+  () => chartLayout.value?.minHeight
+    || (props.embedded
+      ? `${Math.max(280, Number.parseInt(polarMinHeight.value || "280", 10))}px`
+      : undefined)
+    || polarMinHeight.value,
 );
 
 function categoryAxis(option: any) {
@@ -646,6 +694,7 @@ function renderDomChart() {
 
   sizeRetry = 0;
   chartWidth.value = element.clientWidth;
+  chartHeight.value = element.clientHeight;
   if (!chart) chart = init(element);
   chart.setOption(chartOption.value, { notMerge: true, lazyUpdate: false, silent: true });
   chart.resize();

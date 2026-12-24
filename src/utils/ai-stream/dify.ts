@@ -1,5 +1,7 @@
+import type { AiBlock } from "./chatStreamParser";
 import type { AskSlotOption, AskSlotPayload, ChatResponseMode, ChatStreamEvent, Identifier, ProtocolEvent, SendChatMessageParams } from "@/api/chat/types";
 import { createLogger } from "@/utils/logger";
+import { applyEventToBlocks } from "./chatStreamParser";
 import { parseReportStyleTag } from "./report-style-tag";
 import { parseWorkReportTag } from "./work-report-tag";
 
@@ -584,8 +586,8 @@ function parseAskBlock(value: Record<string, unknown> | null): DifyHistoryBlockD
   if (type === "step") {
     const rows = Array.isArray(data.steps)
       ? data.steps
-        .map(asRecord)
-        .filter((item): item is Record<string, unknown> => Boolean(item))
+          .map(asRecord)
+          .filter((item): item is Record<string, unknown> => Boolean(item))
       : [];
     const slots = rows
       .map(step => parseAskSlotPayload({
@@ -819,13 +821,46 @@ export function extractDifyHistoryBlocks(value: unknown): DifyHistoryBlockData[]
 }
 
 /**
+ * 历史 `events` 中由老正文标签迁移到顶层 `event` 的事件类型。
+ * 与实时 `/v1/chat-messages` 保持同一套判定，历史回看时按同样口径还原卡片：
+ * echarts（图表）、step（步骤卡 + 详情卡）、video（视频卡）、lead（开场引导卡）、
+ * slot / ask（选择框与追问输入）、source（来源引用）、suggestion（推荐追问）。
+ * 其余仍走正文标签的卡片（image / table / gantt 等）若也出现在 events 中一并兼容。
+ */
+const HISTORY_CARD_EVENTS = new Set([
+  "echarts",
+  "step",
+  "video",
+  "lead",
+  "slot",
+  "ask",
+  "source",
+  "suggestion",
+  "image",
+  "table",
+  "gantt",
+  "navigation",
+  "assistant_navigation",
+  "voice",
+]);
+
+/** 正文由 answer 负责；临时提示 / 思考 / 状态等瞬时事件在历史回看时不重放。 */
+const HISTORY_SKIP_BLOCK_TYPES = new Set([
+  "answer",
+  "tips",
+  "think",
+  "status",
+  "error",
+  "tool_call",
+]);
+
+/**
  * 从历史消息附带的 `events` 数组还原富内容卡片。
  *
- * 新版 `/proxy/v1/messages` 不再把图表塞进 `answer` 的 `<COMPONENT type="echarts">` 标签，
- * 而是把本轮顶层事件存进 `events` 数组，按 `event === "echarts"` 判定图表。
- * 这里复用 `createDifyEventNormalizer` 的同一套归一化规则（兼容 `data` 即 option、
- * `data.option` / `data.layout` 包装形态），保证历史与实时口径一致；正文仍由 answer 负责，
- * 其他事件在回看历史时不重放。
+ * 新版 `/proxy/v1/messages` 不再把卡片塞进 `answer` 的 `<COMPONENT>` 标签，
+ * 而是把本轮顶层事件存进 `events` 数组。这里复用 `createDifyEventNormalizer` +
+ * `applyEventToBlocks` 的同一套归一化与折叠规则，保证历史与实时口径一致；
+ * 正文仍由 answer 负责，瞬时状态事件不重放。
  */
 export function extractDifyHistoryEventBlocks(
   events: unknown,
@@ -840,10 +875,12 @@ export function extractDifyHistoryEventBlocks(
     ...(references?.messageId != null ? { message_id: references.messageId } : {}),
     ...(references?.taskId != null ? { task_id: references.taskId } : {}),
   };
-  const blocks: DifyHistoryBlockData[] = [];
+  let folded: AiBlock[] = [];
   for (const raw of list) {
     const record = asRecord(raw);
-    if (!record || String(record.event || "").toLowerCase() !== "echarts") continue;
+    if (!record) continue;
+    const eventName = String(record.event || "").toLowerCase();
+    if (!HISTORY_CARD_EVENTS.has(eventName)) continue;
     let payload = record;
     // 兼容 data 为 JSON 字符串的情况（部分网关把 event data 序列化成字符串存下来）
     if (typeof record.data === "string") {
@@ -856,17 +893,20 @@ export function extractDifyHistoryEventBlocks(
       }
     }
     // 兼容 option 直接挂在顶层、或事件本身就是 ECharts option 的情况
-    if (!payload.data && (payload.option || payload.series || payload.xAxis || payload.yAxis)) {
+    if (eventName === "echarts" && !payload.data
+      && (payload.option || payload.series || payload.xAxis || payload.yAxis)) {
       payload = { ...payload, data: payload.option && typeof payload.option === "object" ? payload.option : payload };
     }
-    const event = normalize({ ...fallbackRefs, ...payload });
-    const chartEvent = Array.isArray(event)
-      ? event.find(item => item && !(item instanceof Error) && item.event === "chart")
-      : event;
-    if (!chartEvent || chartEvent instanceof Error || chartEvent.event !== "chart") continue;
-    blocks.push({ type: "chart", payload: chartEvent.data });
+    const normalized = normalize({ ...fallbackRefs, ...payload });
+    const events = Array.isArray(normalized) ? normalized : [normalized];
+    for (const item of events) {
+      if (!item || item instanceof Error) continue;
+      folded = applyEventToBlocks(folded, item).blocks;
+    }
   }
-  return blocks;
+  return folded
+    .filter(block => !HISTORY_SKIP_BLOCK_TYPES.has(block.type))
+    .map(block => ({ type: block.type as DifyHistoryBlockData["type"], payload: block.payload }));
 }
 
 /**
@@ -1206,7 +1246,11 @@ export function createDifyEventNormalizer() {
           const replace = customData.is_delta === false;
           if (replace) wrappedAnswerBuffer = "";
           const answerEvents = extractSanvistEvents(
-            String(customData.content || ""), references, shouldReplace || replace, skipAnswers, true,
+            String(customData.content || ""),
+            references,
+            shouldReplace || replace,
+            skipAnswers,
+            true,
           );
           events.push(...answerEvents);
           if (answerEvents.some(event => event.event === "message")) shouldReplace = false;

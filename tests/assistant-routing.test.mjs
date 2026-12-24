@@ -445,3 +445,44 @@ test('共享执行：配件弹层及维修确认/直接进入都执行在当前�
   assert.equal(globalThis.navCalls.length, 4);
   delete globalThis.navCalls;
 });
+
+test('历史 events 按顶层 event 还原所有由标签迁移的卡片，瞬时事件不重放', () => {
+  const refs = { conversationId: 'session-1', messageId: 'message-1' };
+  const option = { series: [{ type: 'pie', data: [{ name: 'A', value: 1 }] }] };
+  const events = [
+    { event: 'tips', data: { text: '查询中' } },
+    { event: 'emergency', data: {} },
+    { event: 'voice', data: { text: '播报稿' } },
+    { event: 'voice_style', data: { style: 'warm' } },
+    { event: 'language_switch', data: { language: 'en' } },
+    { event: 'color_switch', data: { mode: 'dark' } },
+    { event: 'qrcode', data: { text: '扫码', content: 'https://example.com' } },
+    { event: 'message', answer: '正文由 answer 负责' },
+    { event: 'echarts', data: JSON.stringify(option) },
+    { event: 'slot', data: { slot_name: 'response_language', selection: 'single', options: [{ label: '中文', value: 'zh' }] } },
+    { event: 'ask', data: { options: [{ label: '继续', value: 'yes' }], input: { placeholder: '补充说明' } } },
+    { event: 'source', data: { evidence: [{ url: 'https://example.com/doc', title: '手册' }] } },
+    { event: 'suggestion', data: { items: [{ label: '继续排查' }] } },
+    { event: 'video', data: { url: 'https://example.com/v.mp4', title: '演示' } },
+    { event: 'lead', data: { text: '请选择设备', options: ['设备A'] } },
+    { event: 'step', data: { title: '更换滤芯', steps: [{ id: 's1', title: '停车熄火', action: '拉手刹' }] } },
+  ];
+  const blocks = extractDifyHistoryEventBlocks(events, refs);
+  assert.deepEqual(blocks.map(block => block.type), [
+    'chart', 'ask-slot', 'ask-slot', 'source', 'suggestion', 'video', 'guide-lead', 'guide-step', 'guide-check',
+  ]);
+  assert.deepEqual(blocks[0].payload.option, option);
+  assert.equal(blocks[1].payload.slot_name, 'response_language');
+  assert.equal(blocks[2].payload.input.placeholder, '补充说明');
+  assert.equal(blocks[3].payload.evidence[0].url, 'https://example.com/doc');
+  assert.equal(blocks[5].payload.url, 'https://example.com/v.mp4');
+  assert.equal(blocks[6].payload.text, '请选择设备');
+  assert.equal(blocks[7].payload.auto_open, true);
+  assert.equal(blocks[8].payload.step_id, 's1');
+  // 多轮追问（guide-suggestion）也能从 events 还原
+  const guideSuggestion = extractDifyHistoryEventBlocks([{
+    event: 'suggestion',
+    data: { items: [{ question: '接下来？', options: [{ label: '查看图表', value: 'chart' }] }] },
+  }], refs);
+  assert.deepEqual(guideSuggestion.map(block => block.type), ['guide-suggestion']);
+});

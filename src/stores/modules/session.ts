@@ -128,26 +128,33 @@ export function mapHistoryMessages(
         return !(useUserStore().operatorRole?.roleKey === "novice_operator" && block.type === "voice");
       });
     /**
-     * 新版 /proxy/v1/messages 的图表不再写进 answer，而是放在 events 数组里按
-     * `event === "echarts"` 下发；这里按同一套顶层事件规则还原成 chart 块。
-     * 老会话可能 answer 标签与 events 同时带同一张图，按 option 内容去重。
+     * 新版 /proxy/v1/messages 把原先写在 answer 标签里的卡片放到 events 数组，
+     * 按顶层 event 下发；这里复用实时归一化规则还原成对应的气泡卡片。
+     * 老会话可能 answer 标签与 events 同时带同一张卡，按卡片内容去重。
      */
     const eventBlocks = extractDifyHistoryEventBlocks(item?.events, {
       conversationId: sessionId ?? undefined,
       messageId: messageId ?? undefined,
     });
-    const chartKeys = new Set(
+    const cardKey = (block: { type: string; payload: Record<string, unknown> }) => {
+      const payload = { ...block.payload };
+      // 标签还原与顶层事件还原可能只在自动展开标记上不同，比较内容时忽略
+      delete payload.auto_open;
+      delete payload.replayed;
+      return `${block.type}:${JSON.stringify(payload)}`;
+    };
+    const seenCardKeys = new Set(
       answerBlocks
-        .filter(block => block.type === "chart")
-        .map(block => JSON.stringify(block.payload?.option)),
+        .filter(block => block.type !== "answer")
+        .map(cardKey),
     );
     const mergedBlocks = [
       ...answerBlocks,
       ...eventBlocks.filter((block) => {
-        if (block.type !== "chart") return true;
-        const key = JSON.stringify(block.payload?.option);
-        if (chartKeys.has(key)) return false;
-        chartKeys.add(key);
+        if (block.type === "answer") return true;
+        const key = cardKey(block);
+        if (seenCardKeys.has(key)) return false;
+        seenCardKeys.add(key);
         return true;
       }),
     ];
