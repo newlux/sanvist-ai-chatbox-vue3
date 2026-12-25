@@ -39,7 +39,6 @@ function runNativeKeyOperation<T>(operation: () => Promise<T>): Promise<T> {
   return pending;
 }
 
-
 const VOLUME_KEYS = new Set(["volumeup", "volumedown", "volumemute"]);
 /** 返回键：KEYCODE_BACK = 4，Linux scanCode 158 */
 const BACK_KEYS = new Set(["back", "escape", "esc", "browser_back"]);
@@ -174,12 +173,16 @@ export function useRemoteKey(options: UseRemoteKeyOptions) {
   function connect(token: number, forceResubscribe = false) {
     const pending = connectImpl(token, forceResubscribe);
     pendingConnection = pending;
-    const clear = () => { if (pendingConnection === pending) pendingConnection = null; };
+    const clear = () => {
+      if (pendingConnection === pending) pendingConnection = null;
+    };
     void pending.then(clear, clear);
     return pending;
   }
 
   async function connectImpl(token: number, forceResubscribe = false) {
+    // 注册前最后一道开关兜底：防止 start() 之外的同步/重连路径绕过配置
+    if (!REMOTE_VOICE_KEY_ENABLED) return false;
     const startedAt = Date.now();
     if (forceResubscribe && unsubscribe) {
       // 旧订阅可能绑在已经失效的 bridge 上，解绑本身也可能抛错：不能让它挡住后面的重订阅
@@ -318,6 +321,12 @@ export function useRemoteKey(options: UseRemoteKeyOptions) {
    */
   async function sync(source = "unknown") {
     if (pendingStop) await pendingStop;
+    if (!REMOTE_VOICE_KEY_ENABLED) {
+      // 配置关闭时，回到前台 / 页面显式 sync 都不能绕过 start() 的开关重建原生监听
+      supported.value = false;
+      logger.debug("遥控器重连跳过：配置中已关闭（VITE_REMOTE_VOICE_KEY）", { source });
+      return;
+    }
     if (disposed || !options.enabled.value || !supported.value || syncing || starting) {
       // 重连被挡住的四种原因分开打：容器回来时 enabled 没翻、宿主不支持、
       // 上一次重连还没结束、首次注册还在途中 —— 真机排查直接看这一行
@@ -398,6 +407,7 @@ export function useRemoteKey(options: UseRemoteKeyOptions) {
    * 真不支持时下一次仍会失败并再次降级，10s 内不重复尝试。
    */
   function revive(source: string) {
+    if (!REMOTE_VOICE_KEY_ENABLED) return;
     if (supported.value) return;
     const now = Date.now();
     if (now - lastReviveAt < REVIVE_GUARD_MS) return;

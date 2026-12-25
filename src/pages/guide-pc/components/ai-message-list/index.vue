@@ -856,13 +856,34 @@ function alignToReplyEnd(forceUp = false, attempt = 0) {
 
       const currentScrollTop = Math.max(0, listTop - innerTop);
       const next = Math.max(0, Math.round(target));
+      // #ifdef H5
+      const innerEl = document.querySelector(".msg-list__inner");
+      const scroller = findScrollableAncestor(innerEl) || findScrollLayer(innerEl);
+      const actualScrollTop = scroller ? scroller.scrollTop : currentScrollTop;
+      // #endif
       // 落点是绝对值：不在落点上就对齐（发送后、以及回复里出现参考来源时，都可能要往上收回来）
-      if (next === Math.round(currentScrollTop)) return;
+      if (next === Math.round(actualScrollTop)) return;
       scrollTopPx.value = next;
       // #ifdef H5
       // uni 的 scroll-top 落不到内层滚动容器上，这里再直接操作一次 DOM
-      const scroller = findScrollableAncestor(document.querySelector(".msg-list__inner"));
       if (scroller) scroller.scrollTop = next;
+      /**
+       * 自检：设完立刻读回来，没到位说明可滚量不够（内容高度 / 垫白还没反映到 scrollHeight，
+       * 或历史前插后布局变了），浏览器把落点钳在前面 —— 视图停在目标落点上方，
+       * 对话多时本轮提问上方就会偶发留一大片空白。
+       * 按真实差额补白后重算一次，直到落点可达（上限防抖，与 alignMessageToTop 同口径）。
+       */
+      const shortfall = scroller ? next - scroller.scrollTop : 0;
+      if (shortfall > 1 && attempt < PIN_LIFT_MAX_TRIES) {
+        const wantedSpacer = Math.min(
+          PIN_SPACER_MAX_PX,
+          shortReplySpacerPx.value + Math.ceil(shortfall) + PIN_SPACER_SLACK_PX,
+        );
+        if (wantedSpacer > shortReplySpacerPx.value) {
+          shortReplySpacerPx.value = wantedSpacer;
+          nextTick(() => alignToReplyEnd(forceUp, attempt + 1));
+        }
+      }
       // #endif
     });
 }
@@ -1153,7 +1174,14 @@ function observeContentHeight() {
     if (Math.abs(height - lastContentHeight) < 1) return;
     const grew = height > lastContentHeight;
     lastContentHeight = height;
-    if (grew && props.pinnedToBottom) emit("content-grow");
+    if (grew && props.pinnedToBottom) {
+      emit("content-grow");
+    }
+    // 内容变短（切到短步骤、卡片收起）时，按旧高度垫的空白会多出一截，
+    // 贴底状态下重新收敛一次落点，避免视口停在空白上
+    else if (!grew && shortReplySpacerPx.value > 0 && props.pinnedToBottom) {
+      nextTick(() => alignToReplyEnd(true));
+    }
   });
   contentObserver.observe(inner);
   // #endif

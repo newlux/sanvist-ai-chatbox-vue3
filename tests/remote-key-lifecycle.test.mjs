@@ -9,25 +9,47 @@ import { nextTick, ref } from 'vue';
 
 const temp = await mkdtemp(path.join(tmpdir(), 'sanvist-remote-lifecycle-'));
 after(() => rm(temp, { recursive: true, force: true, maxRetries: 3 }));
+const nativeMock = { name: 'native-mock', setup(builder) {
+  builder.onResolve({ filter: /^vue$/ }, () => ({ path: path.resolve('node_modules/vue/index.mjs'), external: true }));
+  builder.onResolve({ filter: /^(@\/utils\/(logger|platform\/mpaas)|@dcloudio\/uni-app)$/ }, args => ({ path: args.path, namespace: 'mock' }));
+  builder.onLoad({ filter: /.*/, namespace: 'mock' }, args => ({ contents:
+    args.path.includes('logger') ? 'export const createLogger=()=>({info(){},warn(){},debug(){}});'
+      : args.path.includes('uni-app') ? 'export const onShow=()=>{};'
+        : `export const onNativeEvent=()=>()=>{};
+           export const onRemoteKeyEvent=cb=>globalThis.remoteFixture.subscribe(cb);
+           export const registerRemoteKeyListener=cb=>globalThis.remoteFixture.register(cb);
+           export const unregisterRemoteKeyListener=()=>globalThis.remoteFixture.unregister();`,
+  }));
+} };
+
 await build({
   entryPoints: ['src/hooks/useRemoteKey.ts'], outfile: path.join(temp, 'hook.mjs'),
   bundle: true, platform: 'node', format: 'esm',
   // 与测试使用同一个 Vue 实例。
   define: { 'import.meta.env.VITE_REMOTE_VOICE_KEY': '"Y"' },
-  plugins: [{ name: 'native-mock', setup(builder) {
-    builder.onResolve({ filter: /^vue$/ }, () => ({ path: path.resolve('node_modules/vue/index.mjs'), external: true }));
-    builder.onResolve({ filter: /^(@\/utils\/(logger|platform\/mpaas)|@dcloudio\/uni-app)$/ }, args => ({ path: args.path, namespace: 'mock' }));
-    builder.onLoad({ filter: /.*/, namespace: 'mock' }, args => ({ contents:
-      args.path.includes('logger') ? 'export const createLogger=()=>({info(){},warn(){},debug(){}});'
-        : args.path.includes('uni-app') ? 'export const onShow=()=>{};'
-          : `export const onNativeEvent=()=>()=>{};
-             export const onRemoteKeyEvent=cb=>globalThis.remoteFixture.subscribe(cb);
-             export const registerRemoteKeyListener=cb=>globalThis.remoteFixture.register(cb);
-             export const unregisterRemoteKeyListener=()=>globalThis.remoteFixture.unregister();`,
-    }));
-  } }],
+  plugins: [nativeMock],
 });
 const { useRemoteKey } = await import(pathToFileURL(path.join(temp, 'hook.mjs')));
+
+// 关闭开关的构建变体，并挂上最小 document/window 以便触发 visibilitychange / focus 回到前台链路
+await build({
+  entryPoints: ['src/hooks/useRemoteKey.ts'], outfile: path.join(temp, 'hook-disabled.mjs'),
+  bundle: true, platform: 'node', format: 'esm',
+  define: { 'import.meta.env.VITE_REMOTE_VOICE_KEY': '"N"' },
+  plugins: [nativeMock],
+});
+const documentListeners = new Map();
+const windowListeners = new Map();
+globalThis.document = {
+  visibilityState: 'visible',
+  addEventListener: (type, fn) => documentListeners.set(type, fn),
+  removeEventListener: (type) => documentListeners.delete(type),
+};
+globalThis.window = {
+  addEventListener: (type, fn) => windowListeners.set(type, fn),
+  removeEventListener: (type) => windowListeners.delete(type),
+};
+const { useRemoteKey: useRemoteKeyDisabled } = await import(pathToFileURL(path.join(temp, 'hook-disabled.mjs')));
 const key = { action: 'down', repeatCount: 0, key: 'volumeup', keyCode: 24, scanCode: 0 };
 
 await build({
@@ -47,6 +69,34 @@ await build({
 const { default: NativeRecorder } = await import(pathToFileURL(path.join(temp, 'recorder.mjs')));
 const turn = () => new Promise(resolve => setImmediate(resolve));
 
+
+test('VITE_REMOTE_VOICE_KEY=N 时，start / 回到前台 sync / revive / enabled 翻转全链路都不注册', async () => {
+  let registrations = 0, subscriptions = 0;
+  globalThis.remoteFixture = {
+    subscribe: () => { subscriptions++; return () => {}; },
+    register: async () => { registrations++; },
+    unregister: async () => {},
+  };
+  const enabled = ref(true);
+  const hook = useRemoteKeyDisabled({ enabled });
+  await nextTick(); await turn();
+  await hook.start();
+  await hook.sync('resume');
+  // 模拟回到前台信号（visibilitychange / window focus）：revive + sync 不能绕过开关
+  documentListeners.get('visibilitychange')?.();
+  windowListeners.get('focus')?.();
+  await turn();
+  // 页面可见性 / onShow 翻转 enabled 后同样不能注册
+  enabled.value = false; await nextTick(); await turn();
+  enabled.value = true; await nextTick(); await turn();
+  await hook.sync('uni-onshow');
+  await turn();
+  assert.equal(registrations, 0);
+  assert.equal(subscriptions, 0);
+  assert.equal(hook.supported.value, false);
+  assert.equal(hook.registered.value, false);
+  hook.stop();
+});
 
 test('停用后即使原生继续推旧 callback，也不触发旧页面录音；恢复后重新受理', async () => {
   let callback, count = 0;

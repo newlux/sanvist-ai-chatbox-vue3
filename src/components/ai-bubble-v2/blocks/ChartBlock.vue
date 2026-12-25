@@ -30,6 +30,8 @@ const logger = createLogger("chart");
 const chartRoot = ref<unknown>(null);
 useVerticalScrollGesture(chartRoot);
 const chartEl = ref<unknown>(null);
+/** 可视滚动容器宽度（不含横向撑开的画布），用于判断标题是否超出可视区域 */
+const viewportWidth = ref(320);
 const chartWidth = ref(320);
 const chartHeight = ref(280);
 const failed = ref(false);
@@ -48,6 +50,8 @@ const DEFAULT_CATEGORY_WIDTH = 96;
 const MIN_CATEGORY_WIDTH = 72;
 /** 分组柱状图每根柱的最小横向占位：保证柱顶数字（如 18.91）互不挤压 */
 const MIN_BAR_LABEL_SLOT = 30;
+/** 横向条形图每个类目行的最小高度：避免长设备名与柱顶数字上下挤在一起 */
+const HORIZONTAL_BAR_ROW_HEIGHT = 26;
 const DEFAULT_FONT_SIZE = 11;
 const DEFAULT_FONT_FAMILY = "sans-serif";
 /** 画布左右基础留白：压到 8px，让绘图区更贴近正文左边缘（与文字对齐） */
@@ -181,23 +185,42 @@ function normalizeSeries(series: any[], textColor: string) {
   });
 }
 
-/** 长标题按可用宽度换行后的实际行数，避免居中时左右两端超出画布被裁掉 */
-function wrappedLineCount(text: string, textStyle: Record<string, any>, maxWidth: number) {
-  return String(text || "")
-    .split("\n")
-    .reduce((count, line) => count + Math.max(1, Math.ceil(longestLineWidth(line, textStyle) / maxWidth)), 0);
+/** 标题按当前字号渲染所需的完整宽度（不换行、不省略） */
+function titleTextWidth(title: any) {
+  return toArray(title).reduce((max, item) => {
+    if (item?.show === false) return max;
+    const textStyle = { fontSize: DEFAULT_FONT_SIZE + 2, ...item?.textStyle };
+    const subtextStyle = { fontSize: DEFAULT_FONT_SIZE, ...item?.subtextStyle };
+    return Math.max(
+      max,
+      ...String(item?.text || "").split("\n").map(line => longestLineWidth(line, textStyle)),
+      ...String(item?.subtext || "").split("\n").map(line => longestLineWidth(line, subtextStyle)),
+    );
+  }, 0);
 }
 
-function titleHeight(title: any, chartWidth = 320) {
-  const availableWidth = Math.max(80, chartWidth - 24);
+/**
+ * 标题超出可视宽度时不再换行（换行会占用高度、把下方图表挤得更紧），
+ * 而是按完整文本宽度撑开画布，由外层 scroll-view 横向滚动查看左右两端。
+ */
+function titleLayout(title: any, availableWidth: number) {
+  const fullWidth = Math.ceil(titleTextWidth(title));
+  const limit = Math.max(80, availableWidth - 24);
+  const explicitWidth = toArray(title).reduce((max, item) => Math.max(max, Number(item?.width) || 0), 0);
+  const width = explicitWidth || (fullWidth > limit ? fullWidth + 8 : limit);
+  return { fullWidth, limit, width, overflowing: fullWidth > limit };
+}
+
+function titleHeight(title: any, availableWidth = 320) {
+  const { width } = titleLayout(title, availableWidth);
   return toArray(title).reduce((height, item) => {
     if (item?.show === false || !String(item?.text || "").trim()) return height;
     const textStyle = { fontSize: DEFAULT_FONT_SIZE + 2, ...item?.textStyle };
     const subtextStyle = { fontSize: DEFAULT_FONT_SIZE, ...item?.subtextStyle };
-    const widthLimit = Number(item?.width) || availableWidth;
-    const titleLines = wrappedLineCount(item.text, textStyle, widthLimit);
+    // 超出时画布已按标题完整宽度撑开，不额外换行；未超出时按显式换行计行数
+    const titleLines = String(item.text).split("\n").reduce((count, line) => count + Math.max(1, Math.ceil(longestLineWidth(line, textStyle) / width)), 0);
     const subtext = String(item?.subtext || "").trim();
-    const subtextLines = subtext ? wrappedLineCount(subtext, subtextStyle, widthLimit) : 0;
+    const subtextLines = subtext ? subtext.split("\n").length : 0;
     return height + titleLines * (Number(textStyle.lineHeight) || Number(textStyle.fontSize) * 1.4)
       + subtextLines * (Number(subtextStyle.lineHeight) || Number(subtextStyle.fontSize) * 1.4)
       + TITLE_VERTICAL_PADDING;
@@ -222,28 +245,26 @@ function legendHeight(legend: any, series: any[], chartWidth: number) {
   }, 0);
 }
 
-function normalizeTitle(title: any, textColor: string, chartWidth = 320) {
+function normalizeTitle(title: any, textColor: string, availableWidth = 320) {
+  const { width, overflowing } = titleLayout(title, availableWidth);
+  const overflow = overflowing ? "none" : "breakAll";
   return toArray(title).map(item => ({
     ...item,
-    left: item?.left ?? "center",
+    // 超出可视宽度时左对齐，从滚动起始位置就能看到标题开头，向右滚动看完整内容
+    left: item?.left ?? (overflowing ? "left" : "center"),
     top: 0,
-    /**
-     * ECharts 的 overflow:"break" 只有在设置 width 时才会换行。
-     * 不设 width 时长标题（「已核实设备合计 · 里程 · 2026-12-14 ~ 2026-12-20 · 7/7」）
-     * 居中绘制会左右两端同时超出画布被裁切；补上画布宽度后自动换行完整显示。
-     */
-    width: item?.width ?? Math.max(80, chartWidth - 24),
+    width: item?.width ?? width,
     textStyle: {
       fontSize: DEFAULT_FONT_SIZE + 2,
       fontWeight: 600,
       ...item?.textStyle,
-      overflow: "breakAll",
+      overflow,
       color: textColor,
     },
     subtextStyle: {
       fontSize: DEFAULT_FONT_SIZE,
       ...item?.subtextStyle,
-      overflow: "breakAll",
+      overflow,
       color: textColor,
     },
   }));
@@ -399,8 +420,15 @@ function axisBottomSpace(axis: any) {
   return Math.ceil(labelMargin + labelHeight + axisNameSpace + 12);
 }
 
-function resolveTopSpace(option: any, xAxes: any[], yAxes: any[], series: any[], chartWidth: number) {
-  const titleSpace = titleHeight(option.title, chartWidth);
+function resolveTopSpace(
+  option: any,
+  xAxes: any[],
+  yAxes: any[],
+  series: any[],
+  chartWidth: number,
+  availableWidth = chartWidth,
+) {
+  const titleSpace = titleHeight(option.title, availableWidth);
   const legendSpace = legendHeight(option.legend, series, chartWidth);
   const hasYAxisName = yAxes.some(axis => String(axis?.name || "").trim());
   const topAxes = xAxes.filter(axis => axis?.position === "top");
@@ -409,7 +437,14 @@ function resolveTopSpace(option: any, xAxes: any[], yAxes: any[], series: any[],
   return Math.max(DEFAULT_GRID_TOP + titleSpace + legendSpace + axisNameSpace, topAxisSpace);
 }
 
-function createDefaultGrid(option: any, xAxes: any[], yAxes: any[], series: any[], chartWidth: number) {
+function createDefaultGrid(
+  option: any,
+  xAxes: any[],
+  yAxes: any[],
+  series: any[],
+  chartWidth: number,
+  availableWidth = chartWidth,
+) {
   const rightAxes = yAxes.filter(axis => axis?.position === "right");
   const bottomAxes = xAxes.filter(axis => axis?.position !== "top");
 
@@ -422,7 +457,7 @@ function createDefaultGrid(option: any, xAxes: any[], yAxes: any[], series: any[
   const bottom = Math.max(DEFAULT_GRID_BOTTOM, ...bottomAxes.map(axisBottomSpace));
 
   return {
-    top: resolveTopSpace(option, xAxes, yAxes, series, chartWidth),
+    top: resolveTopSpace(option, xAxes, yAxes, series, chartWidth, availableWidth),
     right: Math.ceil(requiredRight),
     bottom,
     /**
@@ -477,6 +512,7 @@ function normalizeOption(
   textColor = "#0d0d0d",
   lineColor = "#0d0d0d33",
   height = 0,
+  availableWidth = 320,
 ) {
   if (!raw) return raw;
   const option = clone(toRaw(raw));
@@ -484,10 +520,16 @@ function normalizeOption(
   const sourceXAxes = toArray(option.xAxis);
   const sourceYAxes = toArray(option.yAxis);
   const categoryWidth = resolveChartCategoryWidth(layout, sourceSeries);
-  const xAxes = sourceXAxes.map(axis =>
-    applyAxisTheme(normalizeCategoryAxis(axis, categoryWidth), textColor, lineColor));
-  const yAxes = sourceYAxes.map(axis => applyAxisTheme(normalizeCategoryAxis(axis), textColor, lineColor));
-  const titleSpace = titleHeight(option.title, width);
+  const normalizeAxis = (axis: any, categoryAxisWidth?: number) => {
+    const base = isCategoryAxis(axis)
+      ? normalizeCategoryAxis(axis, categoryAxisWidth)
+      // 数值轴：允许 ECharts 自动隐藏重叠刻度（如 0 / 2,000 / 4,000… 挤在一起）
+      : { ...axis, axisLabel: { hideOverlap: true, ...axis?.axisLabel } };
+    return applyAxisTheme(base, textColor, lineColor);
+  };
+  const xAxes = sourceXAxes.map(axis => normalizeAxis(axis, categoryWidth));
+  const yAxes = sourceYAxes.map(axis => normalizeAxis(axis));
+  const titleSpace = titleHeight(option.title, availableWidth);
   const legendSpace = legendHeight(option.legend, sourceSeries, width);
   const series = centerPolarSeries(
     normalizeSeries(sourceSeries, textColor),
@@ -504,7 +546,7 @@ function normalizeOption(
   };
 
   if (option.title) {
-    const title = normalizeTitle(option.title, textColor, width);
+    const title = normalizeTitle(option.title, textColor, availableWidth);
     next.title = Array.isArray(option.title) ? title : title[0];
   }
   if (option.legend) {
@@ -514,7 +556,7 @@ function normalizeOption(
   if (option.xAxis) next.xAxis = Array.isArray(option.xAxis) ? xAxes : xAxes[0];
   if (option.yAxis) next.yAxis = Array.isArray(option.yAxis) ? yAxes : yAxes[0];
   if (option.xAxis || option.yAxis) {
-    const defaultGrid = createDefaultGrid(option, xAxes, yAxes, series, width);
+    const defaultGrid = createDefaultGrid(option, xAxes, yAxes, series, width, availableWidth);
     if (!option.grid) {
       next.grid = defaultGrid;
     } else if (!Array.isArray(option.grid)) {
@@ -564,6 +606,7 @@ const chartOption = computed(
     textColor.value,
     lineColor.value,
     chartHeight.value,
+    viewportWidth.value,
   ),
 );
 /**
@@ -574,19 +617,38 @@ const polarMinHeight = computed(() => {
   const option = props.option as Record<string, any> | null;
   const series = Array.isArray(option?.series) ? option.series : [];
   if (!series.some(item => item?.type === "pie" || item?.type === "radar")) return undefined;
-  const needed = titleHeight(option?.title, chartWidth.value)
+  const needed = titleHeight(option?.title, viewportWidth.value)
     + legendHeight(option?.legend, series, chartWidth.value)
     + POLAR_LEGEND_GAP
     + POLAR_MIN_DIAMETER
     + 16;
   return `${Math.ceil(Math.max(280, needed))}px`;
 });
+/**
+ * 横向条形图按类目数撑高画布：每行至少 HORIZONTAL_BAR_ROW_HEIGHT，
+ * 避免设备名、柱顶数字和底部数值刻度上下叠在一起。
+ */
+const horizontalBarMinHeight = computed(() => {
+  const option = props.option as Record<string, any> | null;
+  const yAxis = toArray(option?.yAxis).find(isCategoryAxis);
+  const categories = Array.isArray(yAxis?.data) ? yAxis.data : [];
+  if (!categories.length) return undefined;
+  const xAxis = toArray(option?.xAxis)[0];
+  const series = Array.isArray(option?.series) ? option.series : [];
+  const needed = titleHeight(option?.title, viewportWidth.value)
+    + legendHeight(option?.legend, series, chartWidth.value)
+    + axisBottomSpace(xAxis)
+    + categories.length * HORIZONTAL_BAR_ROW_HEIGHT
+    + 16;
+  return `${Math.ceil(Math.max(280, needed))}px`;
+});
 const chartMinHeight = computed(
   () => chartLayout.value?.minHeight
     || (props.embedded
-      ? `${Math.max(280, Number.parseInt(polarMinHeight.value || "280", 10))}px`
+      ? `${Math.max(280, Number.parseInt(polarMinHeight.value || horizontalBarMinHeight.value || "280", 10))}px`
       : undefined)
-    || polarMinHeight.value,
+    || polarMinHeight.value
+    || horizontalBarMinHeight.value,
 );
 
 function categoryAxis(option: any) {
@@ -598,10 +660,14 @@ function horizontalCategoryAxis(option: any) {
 }
 
 const chartMinWidth = computed(() => {
+  // 标题超出可视宽度时按完整标题宽度撑开画布，让外层 scroll-view 可以横向滚动查看左右两端
+  const titleMinWidth = Math.ceil(titleLayout(props.option?.title, viewportWidth.value).width + 24);
   const option = chartOption.value;
   const axis = horizontalCategoryAxis(option);
   const categories = Array.isArray(axis?.data) ? axis.data : [];
-  if (!categories.length) return undefined;
+  if (!categories.length) {
+    return titleMinWidth > viewportWidth.value ? `${titleMinWidth}px` : undefined;
+  }
 
   const categoryWidth = resolveChartCategoryWidth(chartLayout.value, option.series);
   const labelWidth = Number(axis?.axisLabel?.width) || categoryWidth;
@@ -616,7 +682,7 @@ const chartMinWidth = computed(() => {
     (labelWidths[0] || 0) / 2 + (labelWidths[labelWidths.length - 1] || 0) / 2,
   );
 
-  return `${Math.ceil(gridLeft + slotsWidth + gridRight + edgeSpace)}px`;
+  return `${Math.ceil(Math.max(titleMinWidth, gridLeft + slotsWidth + gridRight + edgeSpace))}px`;
 });
 
 function readSeriesValue(item: any) {
@@ -683,6 +749,13 @@ function getChartElement(): HTMLElement | null {
   return typeof HTMLElement !== "undefined" && element instanceof HTMLElement ? element : null;
 }
 
+function getViewportElement(): HTMLElement | null {
+  const target = chartRoot.value as { $el?: unknown } | null;
+  const element = target?.$el ?? target;
+  if (!(typeof HTMLElement !== "undefined" && element instanceof HTMLElement)) return null;
+  return (element.querySelector(".chart-block__scroll") as HTMLElement | null) || element;
+}
+
 function renderDomChart() {
   const element = getChartElement();
   if (!element) {
@@ -710,6 +783,8 @@ function renderDomChart() {
   }
 
   sizeRetry = 0;
+  const viewport = getViewportElement();
+  if (viewport?.clientWidth) viewportWidth.value = viewport.clientWidth;
   chartWidth.value = element.clientWidth;
   chartHeight.value = element.clientHeight;
   if (!chart) chart = init(element);

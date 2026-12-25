@@ -548,14 +548,19 @@ function extractStepSummary(item: Record<string, unknown>): string {
     || String(item.summary || "").trim();
 }
 
+/** 顶层 event=table 与老 <COMPONENT type="table"> / <ASK type="table"> 标签共用同一份表格归一化。 */
+function normalizeTableData(data: Record<string, unknown>) {
+  return String(data.format || "").toLowerCase() === "markdown"
+    ? parseMarkdownTable(data.content)
+    : { columns: data.columns, rows: data.rows };
+}
+
 /** ASK 交互组件：表格 / 图表 / 追问槽位；历史与流式解析共用同一份判定。 */
 function parseAskBlock(value: Record<string, unknown> | null): DifyHistoryBlockData | null {
   const type = String(value?.type || "").toLowerCase();
   const data = asRecord(value?.data) || {};
   if (type === "table") {
-    const table = String(data.format || "").toLowerCase() === "markdown"
-      ? parseMarkdownTable(data.content)
-      : { columns: data.columns, rows: data.rows };
+    const table = normalizeTableData(data);
     return table ? { type: "table", payload: table } : null;
   }
   if (type === "echarts") return { type: "chart", payload: { option: data } };
@@ -662,7 +667,12 @@ function parseAskStreamEvent(value: Record<string, unknown> | null) {
     return { event: "assistant_scene" as const, data: { target: directTarget } };
   }
   const block = parseAskBlock(value);
-  if (block?.type === "table") return { event: "table" as const, data: block.payload };
+  /**
+   * 老 `<COMPONENT type="table">` / `<ASK type="table">` 标签不再作为表格依据：
+   * 新版 /chat-messages 用顶层 `event=table` 下发（见 createDifyEventNormalizer）。
+   * 这里不产出 table 事件，返回 null 让上层吞掉标签源码，避免 JSON 漏进气泡或 TTS。
+   * 历史消息解析（extractDifyHistoryBlocks）仍走 parseAskBlock 的 table 分支，老会话表格照常显示。
+   */
   /**
    * 老 `<COMPONENT type="echarts">` 标签不再作为图表依据：新版 /chat-messages 用顶层
    * `event=echarts` 下发（见 createDifyEventNormalizer）。这里不产出 chart 事件，
@@ -831,9 +841,9 @@ export function extractDifyHistoryBlocks(value: unknown): DifyHistoryBlockData[]
 /**
  * 历史 `events` 中由老正文标签迁移到顶层 `event` 的事件类型。
  * 与实时 `/v1/chat-messages` 保持同一套判定，历史回看时按同样口径还原卡片：
- * echarts（图表）、image（图片）、step（步骤卡 + 详情卡）、video（视频卡）、lead（开场引导卡）、
+ * echarts（图表）、table（表格）、image（图片）、step（步骤卡 + 详情卡）、video（视频卡）、lead（开场引导卡）、
  * slot / ask（选择框与追问输入）、source（来源引用）、suggestion（推荐追问）。
- * 其余仍走正文标签的卡片（table / gantt 等）若也出现在 events 中一并兼容。
+ * 其余仍走正文标签的卡片（gantt 等）若也出现在 events 中一并兼容。
  */
 const HISTORY_CARD_EVENTS = new Set([
   "echarts",
@@ -1371,6 +1381,20 @@ export function createDifyEventNormalizer() {
       const payload = normalizeVideoData(detail);
       if (!payload) return null;
       return { event: "video", ...getReferences(data), data: payload };
+    }
+
+    /**
+     * 表格：新版 /chat-messages 用顶层 `event=table` 直接下发，`data.format=markdown`
+     * 时取 `data.content` 按 Markdown 表格解析，否则取 `data.columns` / `data.rows`；
+     * 与老标签共用 normalizeTableData，展示仍由 chatStreamParser 的 case "table" → TableBlock 完成。
+     * 放在会话引用校验之前：表格事件可能单独下发、不带 conversation_id / message_id。
+     * 老标签只吞源码、不再产出事件；历史消息解析（extractDifyHistoryBlocks）仍保留标签兼容。
+     */
+    if (event === "table") {
+      const detail = asRecord(data.data) || data;
+      const payload = normalizeTableData(detail);
+      if (!payload) return null;
+      return { event: "table", ...getReferences(data), data: payload };
     }
 
     const { conversationId, messageId, taskId } = getReferences(data);
