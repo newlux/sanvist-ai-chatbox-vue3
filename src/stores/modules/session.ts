@@ -10,8 +10,7 @@ import {
   getMessages,
   renameConversation,
 } from "@/api/chat";
-import { stripEmergencyTags, stripReportStyleTags, stripRoleTags, stripVoiceStyleTags } from "@/utils/ai-stream";
-import { extractDifyHistoryBlocks, extractDifyHistoryEventBlocks } from "@/utils/ai-stream/dify";
+import { extractDifyHistoryEventBlocks, extractDifyHistorySpeechText } from "@/utils/ai-stream/dify";
 import { parseRepairCallbackSummary } from "@/utils/repair-callback";
 import { isPodcastSession } from "@/utils/session-scene";
 import { useUserStore } from "./user";
@@ -92,7 +91,10 @@ export function mapHistoryMessages(
   options: { hideNoviceVoice?: boolean } = {},
 ): UiChatMessage[] {
   const mapped: UiChatMessage[] = [];
-  (Array.isArray(list) ? list : []).forEach((raw) => {
+  const hideNoviceVoice = options.hideNoviceVoice === false
+    ? false
+    : useUserStore().operatorRole?.roleKey === "novice_operator";
+  (Array.isArray(list) ? list : []).forEach((raw, index) => {
     const item = raw as Record<string, unknown>;
     const sessionId = (item?.conversationId || fallbackSessionId || null) as Identifier | null;
     const messageId = (item?.id ?? null) as Identifier | null;
@@ -102,74 +104,59 @@ export function mapHistoryMessages(
     // 历史里的回流数据存在 query 上：带 status 的是故障诊断，没有的是快问快答。
     const callbackSummary = isAssistantCallback ? parseRepairCallbackSummary(userText) : null;
     const attachments = mapHistoryAttachments(pickHistoryFileList(item));
-    // 标准 Dify answer 中可能内嵌 SANVIST/ASK/GUIDE 协议，按原顺序还原文本与富内容卡片。
-    const answerBlocks = extractDifyHistoryBlocks(item?.answer)
-      // 历史正文里的 <OWNER>…</OWNER> 身份标签只剔源码、不切身份；
-      // <VOICE_STYLE style="…"> 音色、<REPORT_STYLE style="…"> 播报风格同样只剔源码、不改当前配置：
-      // 回看旧会话不该把当前音色 / 风格改回去；
-      // <EMERGENCY>…</EMERGENCY> 只剔源码、不重复触发加急动作
-      .map(block => block.type === "answer"
-        ? {
-            ...block,
-            payload: {
-              ...block.payload,
-              content: stripEmergencyTags(
-                stripReportStyleTags(stripVoiceStyleTags(stripRoleTags(String(block.payload.content || "")))),
-              ),
-            },
-          }
-        : block)
-      .filter(block => block.type !== "answer" || String(block.payload.content || "").trim())
-      // 新手（分步骤）回看旧会话：连播报素材一起丢 —— 老师傅导语（voice）块本身
-      // 已经不渲染了（AiContentBlocks 一律不显示），这里留着是为了不让它进整段播报。
-      // 任务协同没有新老手之分，调用方传 hideNoviceVoice: false，导语照常念。
-      .filter((block) => {
-        if (options.hideNoviceVoice === false) return true;
-        return !(useUserStore().operatorRole?.roleKey === "novice_operator" && block.type === "voice");
-      });
     /**
-     * 新版 /proxy/v1/messages 把原先写在 answer 标签里的卡片放到 events 数组，
-     * 按顶层 event 下发；这里复用实时归一化规则还原成对应的气泡卡片。
-     * 老会话可能 answer 标签与 events 同时带同一张卡，按卡片内容去重。
+     * 历史展示完全以 /proxy/v1/messages 每条消息的 events 为准：
+     * 按每条事件顶层 event 走与实时对话同一套归一化与折叠，tips 不展示；
+     * 不再从 answer 字段解析正文或卡片，保证图文顺序与卡片形态与实时一致。
      */
     const eventBlocks = extractDifyHistoryEventBlocks(item?.events, {
       conversationId: sessionId ?? undefined,
       messageId: messageId ?? undefined,
     });
-    const cardKey = (block: { type: string; payload: Record<string, unknown> }) => {
-      const payload = { ...block.payload };
-      // 标签还原与顶层事件还原可能只在自动展开标记上不同，比较内容时忽略
-      delete payload.auto_open;
-      delete payload.replayed;
-      return `${block.type}:${JSON.stringify(payload)}`;
-    };
-    const seenCardKeys = new Set(
-      answerBlocks
-        .filter(block => block.type !== "answer")
-        .map(cardKey),
-    );
-    const mergedBlocks = [
-      ...answerBlocks,
-      ...eventBlocks.filter((block) => {
+    const seenCardKeys = new Set<string>();
+    const blocks = eventBlocks
+      .filter((block) => {
         if (block.type === "answer") return true;
-        const key = cardKey(block);
+        const payload = { ...block.payload };
+        // 标签还原与顶层事件还原可能只在自动展开标记上不同，比较内容时忽略
+        delete payload.auto_open;
+        delete payload.replayed;
+        const key = `${block.type}:${JSON.stringify(payload)}`;
         if (seenCardKeys.has(key)) return false;
         seenCardKeys.add(key);
         return true;
-      }),
-    ];
-    const blocks = mergedBlocks.map((block, index) => ({
-      id: `history-${messageId ?? "message"}-${block.type}-${index}`,
-      type: block.type,
-      payload: block.payload,
-      complete: true,
-    }));
+      })
+      .filter(block => !hideNoviceVoice || block.type !== "voice")
+      .map((block, index) => ({
+        id: `history-${messageId ?? "message"}-${block.type}-${index}`,
+        type: block.type,
+        payload: block.payload,
+        complete: true,
+      }));
+    /**
+     * 播报稿与实时链路同源：只从 events 里 event=voice 的 data.text 取，
+     * 新手模式不念老师傅导语（与 useChatSend 的 filterNoviceVoice 口径一致）。
+     */
+    const speechText = hideNoviceVoice
+      ? ""
+      : extractDifyHistorySpeechText(item?.events, {
+          conversationId: sessionId ?? undefined,
+          messageId: messageId ?? undefined,
+        });
     if (!isAssistantCallback && (userText || attachments.length)) {
-      mapped.push({ role: "user", content: userText, attachments, sessionId, messageId });
+      mapped.push({
+        id: `history-user-${messageId ?? `idx-${index}`}`,
+        role: "user",
+        content: userText,
+        attachments,
+        sessionId,
+        messageId,
+      });
     }
     if (blocks.length) {
       const feedback = item?.feedback as { rating?: string; content?: string } | undefined;
       mapped.push({
+        id: `history-ai-${messageId ?? `idx-${index}`}`,
         role: "ai",
         content: "",
         blocks,
@@ -178,6 +165,7 @@ export function mapHistoryMessages(
         ttsPlaybackMode: "realtime",
         ttsLoading: false,
         ttsPlaying: false,
+        speechText,
         sessionId,
         messageId,
         positive: feedback?.rating === "like" ? true : feedback?.rating === "dislike" ? false : null,

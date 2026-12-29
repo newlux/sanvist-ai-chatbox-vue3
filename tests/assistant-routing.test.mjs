@@ -14,7 +14,7 @@ await build({
   define: { 'import.meta.env': '{}' },
 });
 const load = file => import(pathToFileURL(path.join(temp, file)));
-const { createDifyEventNormalizer, extractDifyHistoryBlocks, extractDifyHistoryEventBlocks } = await load('ai-stream/dify.mjs');
+const { createDifyEventNormalizer, extractDifyHistoryBlocks, extractDifyHistoryEventBlocks, extractDifyHistorySpeechText } = await load('ai-stream/dify.mjs');
 const { applyEventToBlocks } = await load('ai-stream/chatStreamParser.mjs');
 const { parseRoleTaggedAnswer } = await load('ai-stream/role-tag.mjs');
 const { parseVoiceStyleTag } = await load('ai-stream/voice-style-tag.mjs');
@@ -185,7 +185,7 @@ test('历史消息仍解析老 suggestion/source 标签，仅供老会话还原'
   const suggestionBlocks = extractDifyHistoryBlocks(suggestionAnswer);
   assert.equal(suggestionBlocks[0].type, 'guide-suggestion');
 });
-test('历史消息 events 数组按 event=echarts 还原图表块，其他事件不重放', () => {
+test('历史消息 events 数组按 event=echarts 还原图表块，正文与卡片都从 events 还原，tips 不重放', () => {
   const option = { series: [{ type: 'line', data: [1, 2, 3] }], xAxis: { type: 'category', data: ['a', 'b', 'c'] } };
   const refs = { conversationId: 's', messageId: 'm' };
   // 历史 events 里的图表事件通常不带 conversation_id / message_id，靠外层消息补引用
@@ -196,20 +196,21 @@ test('历史消息 events 数组按 event=echarts 还原图表块，其他事件
     { event: 'echarts', data: { option, layout: { width: 600 } } },
   ];
   const blocks = extractDifyHistoryEventBlocks(events, refs);
-  assert.equal(blocks.length, 2);
-  assert.deepEqual(blocks.map(block => block.type), ['chart', 'chart']);
-  assert.deepEqual(blocks[0].payload.option, option);
+  assert.equal(blocks.length, 3);
+  assert.deepEqual(blocks.map(block => block.type), ['answer', 'chart', 'chart']);
+  assert.equal(blocks[0].payload.content, '正文');
   assert.deepEqual(blocks[1].payload.option, option);
-  assert.deepEqual(blocks[1].payload.layout, { width: 600 });
+  assert.deepEqual(blocks[2].payload.option, option);
+  assert.deepEqual(blocks[2].payload.layout, { width: 600 });
   // data 为 JSON 字符串 / option 挂在顶层也能还原
   assert.deepEqual(extractDifyHistoryEventBlocks([{ event: 'echarts', data: JSON.stringify(option) }], refs)[0].payload.option, option);
   assert.deepEqual(extractDifyHistoryEventBlocks([{ event: 'echarts', option }], refs)[0].payload.option, option);
   // 事件自带 snake_case 引用时无需外层 references
   assert.deepEqual(extractDifyHistoryEventBlocks([{ event: 'echarts', conversation_id: 's', message_id: 'm', data: option }]).map(block => block.type), ['chart']);
-  // 空 events / 无 echarts / 无会话引用不产出
+  // 空 events / 只有 tips 不产出；外层没带引用也按占位引用还原，避免整条丢卡
   assert.deepEqual(extractDifyHistoryEventBlocks([], refs), []);
   assert.deepEqual(extractDifyHistoryEventBlocks([{ event: 'tips', data: { text: '提示' } }], refs), []);
-  assert.deepEqual(extractDifyHistoryEventBlocks([{ event: 'echarts', data: option }]), []);
+  assert.deepEqual(extractDifyHistoryEventBlocks([{ event: 'echarts', data: option }]).map(block => block.type), ['chart']);
 });
 test('顶层 event=step 展开成步骤卡 + 每步详情卡，老标签不再产出', () => {
   const normalize = createDifyEventNormalizer();
@@ -298,6 +299,19 @@ test('顶层 event=video 归一成 video 块，老标签不再产出', () => {
   assert.equal(parse({ scene: 'guide', type: 'video', data: videoData }).some(item => item.event === 'video'), false);
   // 历史消息仍还原
   assert.equal(extractDifyHistoryBlocks(`<COMPONENT>${JSON.stringify({ scene: 'guide', type: 'video', data: videoData })}</COMPONENT>`)[0].type, 'video');
+  // 字段别名 / data 为 JSON 字符串时也能展示视频预览
+  const alias = normalize({ event: 'video', data: { video_url: 'https://example.com/v2.mp4', cover: 'https://example.com/cover.png', title: '演示二' } });
+  assert.equal(alias.data.url, 'https://example.com/v2.mp4');
+  assert.equal(alias.data.poster, 'https://example.com/cover.png');
+  assert.equal(alias.data.caption, '演示二');
+  const jsonData = normalize({ event: 'video', data: JSON.stringify({ url: 'https://example.com/v3.mp4' }) });
+  assert.equal(jsonData.data.url, 'https://example.com/v3.mp4');
+  assert.equal(applyEventToBlocks([], jsonData).blocks[0].type, 'video');
+  // 与 image 一致的 items[] 下发形态：取首条视频摊平到 payload 顶层
+  const itemsEvent = normalize({ event: 'video', data: { items: [{ chunk_id: 'v1', url: 'https://example.com/v4.mp4', caption: '后配重自装卸' }] } });
+  assert.equal(itemsEvent.data.url, 'https://example.com/v4.mp4');
+  assert.equal(itemsEvent.data.caption, '后配重自装卸');
+  assert.equal(applyEventToBlocks([], itemsEvent).blocks[0].type, 'video');
 });
 test('顶层 event=table 归一成 table 块，markdown 按 content 解析，老标签不再产出', () => {
   const normalize = createDifyEventNormalizer();
@@ -535,22 +549,123 @@ test('历史 events 按顶层 event 还原所有由标签迁移的卡片，瞬�
   ];
   const blocks = extractDifyHistoryEventBlocks(events, refs);
   assert.deepEqual(blocks.map(block => block.type), [
-    'chart', 'table', 'image', 'ask-slot', 'ask-slot', 'source', 'suggestion', 'video', 'guide-lead', 'guide-step', 'guide-check',
+    'answer', 'chart', 'table', 'image', 'ask-slot', 'ask-slot', 'source', 'suggestion', 'video', 'guide-lead', 'guide-step', 'guide-check',
   ]);
-  assert.deepEqual(blocks[0].payload.option, option);
-  assert.deepEqual(blocks[1].payload, { columns: ['设备'], rows: [['泵车']] });
-  assert.equal(blocks[2].payload.items[0].url, 'https://example.com/1.png');
-  assert.equal(blocks[3].payload.slot_name, 'response_language');
-  assert.equal(blocks[4].payload.input.placeholder, '补充说明');
-  assert.equal(blocks[5].payload.evidence[0].url, 'https://example.com/doc');
-  assert.equal(blocks[7].payload.url, 'https://example.com/v.mp4');
-  assert.equal(blocks[8].payload.text, '请选择设备');
-  assert.equal(blocks[9].payload.auto_open, true);
-  assert.equal(blocks[10].payload.step_id, 's1');
+  assert.equal(blocks[0].payload.content, '正文由 answer 负责');
+  assert.deepEqual(blocks[1].payload.option, option);
+  assert.deepEqual(blocks[2].payload, { columns: ['设备'], rows: [['泵车']] });
+  assert.equal(blocks[3].payload.items[0].url, 'https://example.com/1.png');
+  assert.equal(blocks[4].payload.slot_name, 'response_language');
+  assert.equal(blocks[5].payload.input.placeholder, '补充说明');
+  assert.equal(blocks[6].payload.evidence[0].url, 'https://example.com/doc');
+  assert.equal(blocks[8].payload.url, 'https://example.com/v.mp4');
+  assert.equal(blocks[9].payload.text, '请选择设备');
+  assert.equal(blocks[10].payload.auto_open, true);
+  assert.equal(blocks[11].payload.step_id, 's1');
   // 多轮追问（guide-suggestion）也能从 events 还原
   const guideSuggestion = extractDifyHistoryEventBlocks([{
     event: 'suggestion',
     data: { items: [{ question: '接下来？', options: [{ label: '查看图表', value: 'chart' }] }] },
   }], refs);
   assert.deepEqual(guideSuggestion.map(block => block.type), ['guide-suggestion']);
+});
+
+test('历史 events 的 event=voice 还原播报稿，供历史消息点播报按钮调用 TTS', () => {
+  const refs = { conversationId: 'session-1', messageId: 'message-1' };
+  const events = [
+    { event: 'tips', data: { text: '查询中' } },
+    { event: 'voice', data: { text: '请先检查电源' } },
+    { event: 'voice', data: { text: '请先检查电源' } },
+    { event: 'echarts', data: { series: [] } },
+  ];
+  assert.equal(extractDifyHistorySpeechText(events, refs), '请先检查电源');
+  assert.equal(extractDifyHistorySpeechText([{ event: 'voice', data: JSON.stringify({ text: '分片一' }) }], refs), '分片一');
+  assert.equal(extractDifyHistorySpeechText([{ event: 'voice', data: { text: '分片一' } }, { event: 'voice', data: { text: '分片二' } }], refs), '分片一分片二');
+  assert.equal(extractDifyHistorySpeechText([{ event: 'tips', data: { text: '无播报稿' } }], refs), '');
+  assert.equal(extractDifyHistorySpeechText([], refs), '');
+});
+
+test('历史 events 兼容字符串化、大小写/驼峰命名与已归一化事件名', () => {
+  const refs = { conversationId: 's1', messageId: 'm1' };
+  const option = { series: [{ type: 'line', data: [1, 2] }] };
+  const rawEvents = [
+    { event: 'ECHARTS', data: option },
+    { event: 'Image', data: { items: [{ chunk_id: 'c1', url: 'https://example.com/a.png' }] } },
+    { event: 'table', data: JSON.stringify({ format: 'markdown', content: '| 项 |\n| --- |\n| 值 |' }) },
+    { event: 'assistantNavigation', data: { target: 'maintenance_assistant', title: '维修助理' } },
+    { event: 'chart', data: { option: { series: [{ type: 'bar', data: [3] }] } } },
+    { event: 'guide_step', data: { title: '步骤', steps: [{ id: 's1', title: '停车' }] } },
+    { event: 'speech', data: { text: '历史播报稿' } },
+  ];
+  // 整个 events 数组被序列化成字符串，或元素单独被序列化
+  const blocks = extractDifyHistoryEventBlocks(JSON.stringify(rawEvents), refs);
+  assert.deepEqual(blocks.map(block => block.type), [
+    'chart', 'image', 'table', 'assistant-navigation', 'chart', 'guide-step', 'guide-check',
+  ]);
+  assert.deepEqual(blocks[0].payload.option, option);
+  assert.equal(blocks[1].payload.items[0].chunk_id, 'c1');
+  assert.deepEqual(blocks[2].payload, { columns: ['项'], rows: [['值']] });
+  assert.equal(blocks[3].payload.target, 'maintenance_assistant');
+  assert.equal(extractDifyHistorySpeechText(JSON.stringify(rawEvents), refs), '历史播报稿');
+  // 单条事件字符串
+  assert.equal(extractDifyHistoryEventBlocks([JSON.stringify({ event: 'ECHARTS', data: option })], refs)[0].type, 'chart');
+});
+
+test('历史 events 兼容 SSE 原始信封（data 内再套完整事件 JSON）与按事件名分组的对象', () => {
+  const refs = { conversationId: 'session-1', messageId: 'message-1' };
+  const option = { series: [{ type: 'bar', data: [1] }] };
+  const events = [
+    { event: 'image', data: JSON.stringify({ event: 'image', data: { items: [{ chunk_id: 'c1', url: 'https://example.com/1.png' }] } }) },
+    { event: 'echarts', data: JSON.stringify({ event: 'echarts', data: option }) },
+    { event: 'message', data: JSON.stringify({ event: 'message', answer: '信封正文' }) },
+    { event: 'video', data: { event: 'video', data: JSON.stringify({ url: 'https://example.com/v.mp4' }) } },
+  ];
+  const blocks = extractDifyHistoryEventBlocks(events, refs);
+  assert.deepEqual(blocks.map(block => block.type), ['image', 'chart', 'answer', 'video']);
+  assert.equal(blocks[0].payload.items[0].url, 'https://example.com/1.png');
+  assert.deepEqual(blocks[1].payload.option, option);
+  assert.equal(blocks[2].payload.content, '信封正文');
+  assert.equal(blocks[3].payload.url, 'https://example.com/v.mp4');
+  // 按事件名分组的对象映射
+  const mapped = extractDifyHistoryEventBlocks({
+    echarts: option,
+    image: { items: [{ url: 'https://example.com/2.png' }] },
+  }, refs);
+  assert.deepEqual(mapped.map(block => block.type), ['chart', 'image']);
+  assert.deepEqual(mapped[0].payload.option, option);
+  assert.equal(mapped[1].payload.items[0].url, 'https://example.com/2.png');
+  // 未知事件名但载荷是常见卡片（图表 / 单图 URL）时兜底还原
+  assert.deepEqual(extractDifyHistoryEventBlocks([
+    { event: 'custom_chart', data: option },
+    { event: 'custom_image', data: { url: 'https://example.com/3.png' } },
+  ], refs).map(block => block.type), ['chart', 'image']);
+});
+
+test('历史对话按 /proxy/v1/messages 的 events 顺序还原正文、图文、视频、来源与追问，tips 不展示', () => {
+  const refs = { conversationId: 'session-1', messageId: 'message-1' };
+  const events = [
+    { event: 'tips', scene: 'ask', data: { stage: 'understood', text: '提示一' } },
+    { event: 'tips', scene: 'ask', data: { stage: 'querying', text: '提示二' } },
+    { event: 'voice', scene: 'guide', data: { text: '播报稿' } },
+    { event: 'message', answer: '第一段正文\n' },
+    { event: 'image', scene: 'guide', data: { items: [{ chunk_id: 'fig-1', url: 'https://example.com/1.png', caption: '图1' }] } },
+    { event: 'message', answer: '第二段正文\n' },
+    { event: 'video', scene: 'guide', data: { items: [{ chunk_id: 'v-1', url: 'https://example.com/v.mp4', caption: '后配重自装卸' }] } },
+    { event: 'message', answer: '第三段正文\n' },
+    { event: 'source', scene: 'guide', data: { evidence: [{ chunk_id: 'doc-1', url: 'https://example.com/manual.pdf', file_name: '手册' }] } },
+    { event: 'suggestion', scene: 'guide', data: { items: [{ note: '相关问题', suggestion_question: '还想了解什么？', options: [{ id: 'opt_1', label: '继续' }], other_text: '其他问题' }] } },
+  ];
+  const blocks = extractDifyHistoryEventBlocks(events, refs);
+  assert.deepEqual(blocks.map(block => block.type), [
+    'answer', 'image', 'answer', 'video', 'answer', 'source', 'guide-suggestion',
+  ]);
+  assert.deepEqual(blocks.filter(block => block.type === 'answer').map(block => block.payload.content), [
+    '第一段正文\n', '第二段正文\n', '第三段正文\n',
+  ]);
+  assert.equal(blocks[1].payload.items[0].url, 'https://example.com/1.png');
+  assert.equal(blocks[3].payload.url, 'https://example.com/v.mp4');
+  assert.equal(blocks[3].payload.caption, '后配重自装卸');
+  assert.equal(blocks[5].payload.evidence[0].url, 'https://example.com/manual.pdf');
+  assert.equal(blocks[6].payload.options[0].label, '继续');
+  assert.equal(extractDifyHistorySpeechText(events, refs), '播报稿');
 });

@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, inject, unref } from "vue";
 import type { Ref } from "vue";
-import copyIcon from "@/assets/img/icon-action-copy.svg";
+import { computed, inject, unref } from "vue";
 import documentIcon from "@/assets/img/guide-source-document.svg";
 import imageIcon from "@/assets/img/guide-source-image.svg";
 import videoIcon from "@/assets/img/guide-source-video.svg";
+import copyIcon from "@/assets/img/icon-action-copy.svg";
 import { copyGuideResource, normalizeGuideUrl, openGuideResource, previewGuideImages } from "@/utils/guide-content";
 
 defineOptions({ name: "GuideSourceBlock" });
@@ -23,12 +23,20 @@ const bubbleDark = inject<Ref<boolean> | null>("ai-bubble-dark", null);
 const isDark = computed(() => props.dark || Boolean(bubbleDark ? unref(bubbleDark) : false));
 
 const evidence = computed(() => (Array.isArray(props.payload?.evidence) ? props.payload.evidence : [])
-  .map(item => ({
-    ...item,
-    fileType: String(item?.file_type || "DOCUMENT").toUpperCase(),
-    fileName: String(item?.file_name || "查看来源"),
-    url: normalizeGuideUrl(item?.url),
-  }))
+  .map((item) => {
+    const fileType = String(item?.file_type || "DOCUMENT").toUpperCase();
+    // 图片类来源名称按 caption 展示（如「图1-142 组装后配重和臂架(续4)」），不再用 file_name；
+    // PDF / 视频等其它类型仍沿用 file_name
+    const name = fileType === "IMAGE"
+      ? String(item?.caption || "查看来源")
+      : String(item?.file_name || "查看来源");
+    return {
+      ...item,
+      fileType,
+      fileName: name,
+      url: normalizeGuideUrl(item?.url),
+    };
+  })
   .filter(item => item.url));
 
 function typeIcon(fileType: string) {
@@ -43,12 +51,12 @@ function typeIcon(fileType: string) {
  */
 function isPdfSource(item: { fileType: string; url: string }) {
   if (item.fileType === "PDF") return true;
-  return /\.pdf(\?|#|$)/i.test(item.url);
+  return /\.pdf(?:\?|#|$)/i.test(item.url);
 }
 
 function onSourceTap(item: { fileType: string; url: string }) {
   if (item.fileType === "IMAGE") {
-    // 所有 IMAGE 来源一起进预览，可左右切换；captions 用各来源的 file_name，
+    // 所有 IMAGE 来源一起进预览，可左右切换；captions 用各来源的展示名称（图片取 caption）
     // 让预览层在图片下方显示名称（与正文 GuideImageBlock 传 caption 的做法一致）
     const imageSources = evidence.value.filter(source => source.fileType === "IMAGE");
     previewGuideImages(

@@ -232,6 +232,7 @@ function onGuideCheckShare(payload: { element: HTMLElement | null }) {
     :option="block.payload.option"
     :layout="block.payload.layout"
     :embedded="embedded"
+    :dark="dark"
   />
   <AskSlotBlock
     v-else-if="block.type === 'ask-slot'"

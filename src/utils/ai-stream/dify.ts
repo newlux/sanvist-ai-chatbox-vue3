@@ -273,17 +273,90 @@ function normalizeGuideSuggestionData(data: Record<string, unknown>) {
  * 不再 slice(0, 2)：多张图由 GuideImageBlock 轮播卡片完整展示。
  * 顶层 event=image 与历史标签都走这里，保证 payload 形状一致。
  */
+function normalizeImageItems(value: unknown): Record<string, unknown>[] {
+  const list = Array.isArray(value) ? value : [];
+  return list
+    .map((item) => {
+      if (typeof item === "string" && item.trim()) return { url: item.trim() };
+      const record = asRecord(item);
+      if (!record) return null;
+      const url = pickFirstText(record, ["url", "src", "image_url", "imageUrl", "preview_url", "previewUrl", "source_url", "sourceUrl"]);
+      return url ? { ...record, url } : null;
+    })
+    .filter((item): item is Record<string, unknown> => Boolean(item));
+}
+
 function normalizeImageData(data: Record<string, unknown>) {
-  const items = Array.isArray(data.items) ? data.items.filter(item => asRecord(item)?.url) : [];
-  return items.length ? { items } : null;
+  const rawItems = data.items ?? data.images ?? data.data;
+  const items = normalizeImageItems(rawItems);
+  const resolved = items.length ? items : normalizeImageItems(Array.isArray(rawItems) ? [] : [data]);
+  return resolved.length ? { items: resolved } : null;
+}
+
+/** 按候选字段名取第一个非空字符串；视频等卡片的后端字段在不同场景下有别名 */
+function pickFirstText(data: Record<string, unknown>, keys: string[]) {
+  for (const key of keys) {
+    const value = data[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (typeof value === "number") return String(value);
+  }
+  return "";
 }
 
 /**
- * 视频卡归一化：必须有 url，其余字段原样透传。
- * 顶层 event=video 与历史标签都走这里，保证 payload 形状一致。
+ * 视频卡归一化：兼容 url / video_url / file_url / src 等常见字段，
+ * 并补出 poster / caption 给预览卡片用；顶层 event=video 与历史标签共用，
+ * 保证 payload 形状一致。
  */
 function normalizeVideoData(data: Record<string, unknown>) {
-  return data.url ? { ...data } : null;
+  const items = (Array.isArray(data.items) ? data.items : [])
+    .map(asRecord)
+    .filter((item): item is Record<string, unknown> => Boolean(item));
+  // 新版顶层 event=video 与 image 同样按 items[] 下发，取首条可播放视频并摊平到 payload 顶层
+  const first = items.find(item => pickFirstText(item, [
+    "url",
+    "video_url",
+    "videoUrl",
+    "file_url",
+    "fileUrl",
+    "play_url",
+    "playUrl",
+    "src",
+    "link",
+    "video",
+  ])) || {};
+  const source = { ...data, ...first };
+  const url = pickFirstText(source, [
+    "url",
+    "video_url",
+    "videoUrl",
+    "file_url",
+    "fileUrl",
+    "play_url",
+    "playUrl",
+    "src",
+    "link",
+    "video",
+  ]);
+  if (!url) return null;
+  const poster = pickFirstText(source, [
+    "poster",
+    "cover",
+    "cover_url",
+    "coverUrl",
+    "thumbnail",
+    "thumbnail_url",
+    "thumbnailUrl",
+    "image",
+    "img",
+  ]);
+  const caption = pickFirstText(source, ["caption", "title", "name", "file_name", "fileName"]);
+  return {
+    ...source,
+    url,
+    ...(poster ? { poster } : {}),
+    ...(caption ? { caption } : {}),
+  };
 }
 
 /**
@@ -838,39 +911,346 @@ export function extractDifyHistoryBlocks(value: unknown): DifyHistoryBlockData[]
   return foundProtocol || source.toUpperCase().includes(TIPS_OPEN) ? [] : [{ type: "answer", payload: { content: source } }];
 }
 
+/** 历史事件名归一：兼容下划线 / 连字符 / 驼峰 / 大小写 */
+function normalizeHistoryEventName(value: unknown) {
+  return String(value || "")
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/[-\s]+/g, "_")
+    .toLowerCase();
+}
+
 /**
- * 历史 `events` 中由老正文标签迁移到顶层 `event` 的事件类型。
- * 与实时 `/v1/chat-messages` 保持同一套判定，历史回看时按同样口径还原卡片：
- * echarts（图表）、table（表格）、image（图片）、step（步骤卡 + 详情卡）、video（视频卡）、lead（开场引导卡）、
- * slot / ask（选择框与追问输入）、source（来源引用）、suggestion（推荐追问）。
- * 其余仍走正文标签的卡片（gantt 等）若也出现在 events 中一并兼容。
+ * 历史回看时不重放的瞬时 / 动作类事件：
+ * 正文由 answer 负责，过程提示、加急、音色 / 语言 / 外观切换、二维码跳转等只在实时生效，
+ * 其余事件一律按实时 `createDifyEventNormalizer` + `applyEventToBlocks` 同一套口径还原，
+ * 不再用白名单枚举 —— 避免新增 event 或后端换名时历史卡片被静默吞掉。
  */
-const HISTORY_CARD_EVENTS = new Set([
-  "echarts",
-  "step",
-  "video",
-  "lead",
-  "slot",
-  "ask",
-  "source",
-  "suggestion",
-  "image",
-  "table",
-  "gantt",
-  "navigation",
-  "assistant_navigation",
-  "voice",
+const HISTORY_IGNORE_EVENTS = new Set([
+  "tips",
+  "emergency",
+  "voice_style",
+  "language_switch",
+  "color_switch",
+  "qrcode",
+  "assistant_scene",
+  "status",
+  "subtitle",
+  "think",
+  "reasoning_chunk",
+  "agent_thought",
+  "ping",
+  "error",
+  "message_start",
+  "message_end",
+  "workflow_started",
+  "workflow_finished",
+  "workflow_paused",
+  "node_started",
+  "node_finished",
+  "node_retry",
 ]);
 
-/** 正文由 answer 负责；临时提示 / 思考 / 状态等瞬时事件在历史回看时不重放。 */
+/** 正文也要从 events 还原；只跳过临时提示 / 思考 / 过程状态等非展示块。 */
 const HISTORY_SKIP_BLOCK_TYPES = new Set([
-  "answer",
   "tips",
   "think",
   "status",
   "error",
   "tool_call",
 ]);
+
+/**
+ * 折叠后事件名直接还原，不再二次过实时归一化器（否则会被当成未知事件丢掉）。
+ * 同时兼容历史里以 `event=gantt / navigation` 落库的卡片。
+ */
+function normalizedHistoryEvents(
+  eventName: string,
+  payload: Record<string, unknown>,
+  fallbackRefs: Record<string, unknown>,
+): ChatStreamEvent[] {
+  const detail = asRecord(payload.data) || payload;
+  const refs = getReferences({ ...fallbackRefs, ...payload });
+  const toSpeech = (text: unknown): ChatStreamEvent[] => {
+    const clean = String(text || "").trim();
+    return clean ? [{ event: "speech", ...refs, data: { text: clean, type: "voice" } }] : [];
+  };
+  switch (eventName) {
+    case "speech":
+      return toSpeech(detail.text ?? payload.text);
+    case "answer":
+    case "text": {
+      const text = pickFirstText(detail, ["content", "text", "answer", "message"])
+        || (typeof payload.data === "string" ? payload.data.trim() : "");
+      if (!text) return [];
+      return [{ event: "message", ...refs, answer: text, replace: detail.is_delta === false }];
+    }
+    case "chart": {
+      const option = asRecord(detail.option) || detail;
+      if (!Object.keys(option).length) return [];
+      const layout = detail.layout && typeof detail.layout === "object" ? detail.layout : undefined;
+      return [{ event: "chart", ...refs, data: { option, ...(layout ? { layout } : {}) } }];
+    }
+    case "guide_step": {
+      // 与实时 event=step 一致：展开成步骤条 + 每步详情卡
+      const expanded = expandStepBlocks({ type: "guide-step", payload: detail });
+      return expanded.map((item): ChatStreamEvent => item.type === "guide-step"
+        ? { event: "guide_step", ...refs, data: item.payload }
+        : { event: "guide_check", ...refs, data: item.payload });
+    }
+    case "guide_check":
+      return [{ event: "guide_check", ...refs, data: detail }];
+    case "guide_lead":
+      return [{ event: "guide_lead", ...refs, data: detail }];
+    case "ask_slot":
+      return [{ event: "ask_slot", ...refs, data: detail }];
+    case "guide_suggestion":
+      return [{ event: "guide_suggestion", ...refs, data: detail }];
+    case "assistant_navigation":
+      return [{ event: "assistant_navigation", ...refs, data: detail }];
+    case "gantt":
+      return [{ event: "gantt", ...refs, data: detail }];
+    case "navigation": {
+      const block = parseGuideBlock({ type: "navigation", data: detail })
+        || parseAskBlock({ type: "navigation", data: detail });
+      if (block?.type === "assistant-navigation") {
+        return [{ event: "assistant_navigation", ...refs, data: block.payload }];
+      }
+      return [];
+    }
+    default:
+      return [];
+  }
+}
+
+const HISTORY_ENVELOPE_KEYS = ["data", "payload", "event_data", "eventData"] as const;
+
+const HISTORY_PAYLOAD_FIELDS = [
+  "items",
+  "option",
+  "options",
+  "steps",
+  "evidence",
+  "columns",
+  "rows",
+  "url",
+  "video_url",
+  "file_url",
+  "src",
+  "text",
+  "content",
+  "answer",
+  "message",
+  "title",
+  "series",
+  "xAxis",
+  "yAxis",
+  "chunk_id",
+  "caption",
+];
+
+interface UnwrappedHistoryEvent {
+  eventName: string;
+  payload: Record<string, unknown>;
+}
+
+function parseHistoryDetail(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (!trimmed || (!trimmed.startsWith("{") && !trimmed.startsWith("["))) return value;
+  try {
+    return JSON.parse(trimmed);
+  }
+  catch {
+    return value;
+  }
+}
+
+/** 事件记录：对象、[event, data] 二元组，或单条 JSON 字符串 */
+function historyRecord(entry: unknown): Record<string, unknown> | null {
+  const direct = asRecord(entry);
+  if (direct) return direct;
+  if (typeof entry === "string" && entry.trim()) {
+    try {
+      return historyRecord(JSON.parse(entry));
+    }
+    catch {
+      return null;
+    }
+  }
+  if (Array.isArray(entry) && entry.length === 2 && typeof entry[0] === "string") {
+    return { event: entry[0], data: entry[1] };
+  }
+  return null;
+}
+
+/** 把 events 统一成待处理的记录列表：数组、序列化字符串、按事件名分组的对象映射 */
+function historyEventList(events: unknown, depth = 0): unknown[] {
+  if (depth > 3 || events == null) return [];
+  if (Array.isArray(events)) return events;
+  if (typeof events === "string") {
+    const trimmed = events.trim();
+    if (!trimmed) return [];
+    try {
+      return historyEventList(JSON.parse(trimmed), depth + 1);
+    }
+    catch {
+      return [];
+    }
+  }
+  const record = asRecord(events);
+  if (!record) return [];
+  if (record.event || record.type) return [record];
+  return Object.entries(record).map(([key, value]) => {
+    const detail = asRecord(parseHistoryDetail(value));
+    if (!detail) return { event: key, data: value };
+    return { event: detail.event || detail.type || key, ...detail, data: detail };
+  });
+}
+
+function hasHistoryPayloadField(record: Record<string, unknown>) {
+  return HISTORY_PAYLOAD_FIELDS.some(key => record[key] != null);
+}
+
+/**
+ * 把单条历史事件剥成「事件名 + 扁平载荷」：
+ * - 事件可能被存成 SSE 原始信封 `{ event, data: "<完整 JSON 字符串>" }`，
+ *   字符串里还是 `{ event, data: {...} }`，要逐层剥开；
+ * - 内层字段（answer / items / option / text …）同步合并到顶层，实时归一化器与
+ *   历史直连还原共用同一份口径；
+ * - 事件名以内层更具体的事件为准，兼容外层只是 `message` 包装的情况。
+ */
+function unwrapHistoryEvent(
+  record: Record<string, unknown>,
+  fallbackRefs: Record<string, unknown>,
+): UnwrappedHistoryEvent {
+  let eventName = normalizeHistoryEventName(record.event || record.type);
+  let merged: Record<string, unknown> = { ...record };
+  for (let depth = 0; depth < 4; depth += 1) {
+    const key = HISTORY_ENVELOPE_KEYS.find(candidate => merged[candidate] != null);
+    if (!key) break;
+    const raw = parseHistoryDetail(merged[key]);
+    if (Array.isArray(raw)) {
+      merged = { ...merged, data: raw };
+      break;
+    }
+    const detail = asRecord(raw);
+    if (!detail) break;
+    const innerName = normalizeHistoryEventName(detail.event || detail.type);
+    if (innerName) eventName = innerName;
+    const nestedKey = HISTORY_ENVELOPE_KEYS.find(candidate => detail[candidate] != null);
+    // 同一事件载荷自身也可能带 data 字段（例如表格），只有看起来还是信封时才继续剥
+    if (nestedKey && (innerName || !hasHistoryPayloadField(detail))) {
+      merged = { ...merged, ...detail, [key]: detail[nestedKey] };
+      continue;
+    }
+    merged = { ...merged, ...detail, data: detail };
+    break;
+  }
+  return { eventName, payload: { ...fallbackRefs, ...merged } };
+}
+
+/** 未知事件名的兜底：按载荷形态识别常见卡片，避免后端新增 / 改名后历史卡片被静默吞掉 */
+function inferHistoryBlocks(eventName: string, payload: Record<string, unknown>): ChatStreamEvent[] {
+  const detail = asRecord(payload.data) || payload;
+  const refs = getReferences(payload);
+  const option = asRecord(detail.option) || (detail.series || detail.xAxis || detail.yAxis ? detail : null);
+  if (option && Object.keys(option).length) {
+    const layout = detail.layout && typeof detail.layout === "object" ? detail.layout : undefined;
+    return [{ event: "chart", ...refs, data: { option, ...(layout ? { layout } : {}) } }];
+  }
+  const steps = Array.isArray(detail.steps) ? detail.steps : [];
+  if (steps.length) {
+    const expanded = expandStepBlocks({ type: "guide-step", payload: detail });
+    return expanded.map((item): ChatStreamEvent => item.type === "guide-step"
+      ? { event: "guide_step", ...refs, data: item.payload }
+      : { event: "guide_check", ...refs, data: item.payload });
+  }
+  const rawItems = Array.isArray(detail.items)
+    ? detail.items
+    : (Array.isArray(detail.data) ? detail.data as unknown[] : []);
+  if (rawItems.length && rawItems.some(item => typeof item === "string" || asRecord(item)?.url)) {
+    const image = normalizeImageData({ items: rawItems });
+    if (image) return [{ event: "image", ...refs, data: image }];
+  }
+  const url = pickFirstText(detail, ["url", "video_url", "videoUrl", "file_url", "fileUrl", "play_url", "playUrl", "src", "image_url", "imageUrl"]);
+  if (url) {
+    const isVideo = /\.(?:mp4|webm|mov|m3u8|flv|avi)(?:\?|$)/i.test(url) || /video/i.test(eventName);
+    if (isVideo) {
+      const video = normalizeVideoData(detail);
+      if (video) return [{ event: "video", ...refs, data: video }];
+    }
+    const image = normalizeImageData({ items: [detail] });
+    if (image) return [{ event: "image", ...refs, data: image }];
+  }
+  const evidence = Array.isArray(detail.evidence) ? detail.evidence : [];
+  if (evidence.length) {
+    const source = normalizeSourceData(detail);
+    if (source) return [{ event: "source", ...refs, data: source }];
+  }
+  const columns = Array.isArray(detail.columns) ? detail.columns : [];
+  if (columns.length) {
+    const table = normalizeTableData(detail);
+    if (table) return [{ event: "table", ...refs, data: table }];
+  }
+  const text = pickFirstText(detail, ["content", "text", "answer", "message"]);
+  if (text && ["answer", "message", "text", "content", "agent_message", "message_replace"].includes(eventName)) {
+    return [{ event: "message", ...refs, answer: text, replace: false }];
+  }
+  return [];
+}
+
+/**
+ * 历史 `events` 的归一化入口，卡片还原与播报稿提取共用同一套宽容处理：
+ * 兼容整条 events / 单条 event 为 JSON 字符串、data 为 JSON 字符串、option 挂顶层、
+ * 事件名大小写 / 驼峰 / 连字符，以及历史消息自带的会话引用。
+ */
+function normalizeHistoryEvents(
+  events: unknown,
+  references?: { conversationId?: Identifier; messageId?: Identifier; taskId?: Identifier },
+  accept?: (eventName: string) => boolean,
+): ChatStreamEvent[] {
+  const list = historyEventList(events);
+  const normalize = createDifyEventNormalizer();
+  // getReferences 只认 snake_case；这里补上历史消息自身的会话引用，
+  // 否则归一化器会在会话引用校验处把事件判空丢掉。
+  // 历史回看不该因为外层没带 message_id 就整条丢卡，缺省给一组稳定占位引用。
+  const fallbackRefs = {
+    conversation_id: references?.conversationId ?? "history-session",
+    message_id: references?.messageId ?? "history-message",
+    ...(references?.taskId != null ? { task_id: references.taskId } : {}),
+  };
+  const normalizedEvents: ChatStreamEvent[] = [];
+  const pending = [...list];
+  while (pending.length) {
+    const entry = pending.shift();
+    if (Array.isArray(entry) && !(entry.length === 2 && typeof entry[0] === "string")) {
+      pending.unshift(...entry);
+      continue;
+    }
+    const record = historyRecord(entry);
+    if (!record) continue;
+    const { eventName, payload } = unwrapHistoryEvent(record, fallbackRefs);
+    if (!eventName) continue;
+    if (accept && !accept(eventName)) continue;
+    const direct = normalizedHistoryEvents(eventName, payload, fallbackRefs);
+    if (direct.length) {
+      normalizedEvents.push(...direct);
+      continue;
+    }
+    // 统一事件名大小写与命名风格后再交给实时归一化器，避免 "ECHARTS" / "Image" 之类落空
+    const normalized = normalize({ ...payload, event: eventName });
+    const items = Array.isArray(normalized) ? normalized : [normalized];
+    const validItems = items.filter((item): item is ChatStreamEvent => Boolean(item) && !(item instanceof Error));
+    if (validItems.length) {
+      normalizedEvents.push(...validItems);
+      continue;
+    }
+    // 兜底：事件名没被实时归一化器识别，但载荷是常见卡片形态（图表 / 图片 / 表格 / 步骤 / 引用等）
+    normalizedEvents.push(...inferHistoryBlocks(eventName, payload));
+  }
+  return normalizedEvents;
+}
 
 /**
  * 从历史消息附带的 `events` 数组还原富内容卡片。
@@ -884,47 +1264,41 @@ export function extractDifyHistoryEventBlocks(
   events: unknown,
   references?: { conversationId?: Identifier; messageId?: Identifier; taskId?: Identifier },
 ): DifyHistoryBlockData[] {
-  const list = Array.isArray(events) ? events : [];
-  const normalize = createDifyEventNormalizer();
-  // getReferences 只认 snake_case；这里补上历史消息自身的会话引用，
-  // 否则归一化器会在会话引用校验处把事件判空丢掉。
-  const fallbackRefs = {
-    ...(references?.conversationId != null ? { conversation_id: references.conversationId } : {}),
-    ...(references?.messageId != null ? { message_id: references.messageId } : {}),
-    ...(references?.taskId != null ? { task_id: references.taskId } : {}),
-  };
   let folded: AiBlock[] = [];
-  for (const raw of list) {
-    const record = asRecord(raw);
-    if (!record) continue;
-    const eventName = String(record.event || "").toLowerCase();
-    if (!HISTORY_CARD_EVENTS.has(eventName)) continue;
-    let payload = record;
-    // 兼容 data 为 JSON 字符串的情况（部分网关把 event data 序列化成字符串存下来）
-    if (typeof record.data === "string") {
-      try {
-        const parsed = asRecord(JSON.parse(record.data));
-        if (parsed) payload = { ...record, data: parsed };
-      }
-      catch {
-        // 解析不了就保留原样，交给归一化器判空
-      }
-    }
-    // 兼容 option 直接挂在顶层、或事件本身就是 ECharts option 的情况
-    if (eventName === "echarts" && !payload.data
-      && (payload.option || payload.series || payload.xAxis || payload.yAxis)) {
-      payload = { ...payload, data: payload.option && typeof payload.option === "object" ? payload.option : payload };
-    }
-    const normalized = normalize({ ...fallbackRefs, ...payload });
-    const events = Array.isArray(normalized) ? normalized : [normalized];
-    for (const item of events) {
-      if (!item || item instanceof Error) continue;
-      folded = applyEventToBlocks(folded, item).blocks;
-    }
+  for (const item of normalizeHistoryEvents(events, references, name => !HISTORY_IGNORE_EVENTS.has(name))) {
+    folded = applyEventToBlocks(folded, item).blocks;
   }
-  return folded
+  const blocks = folded
     .filter(block => !HISTORY_SKIP_BLOCK_TYPES.has(block.type))
     .map(block => ({ type: block.type as DifyHistoryBlockData["type"], payload: block.payload }));
+  if (!blocks.length && events && (!Array.isArray(events) || events.length)) {
+    logger.warn("历史 events 未还原出展示卡片", { events: JSON.stringify(events).slice(0, 600) });
+  }
+  return blocks;
+}
+
+/**
+ * 从历史 `events` 还原本轮播报稿（顶层 `event=voice` 的 `data.text`）。
+ * 实时链路里这条事件产出 `speech` → `snapshot.speechText` → 挂在消息上给气泡播音按钮用；
+ * 历史链路之前只还原卡片、丢了 speechText，导致回看历史时点播放报按钮取不到文本、
+ * 不会请求 `/speech/tts/v2/stream`。这里按同一归一化口径补回，保持与实时一致。
+ */
+export function extractDifyHistorySpeechText(
+  events: unknown,
+  references?: { conversationId?: Identifier; messageId?: Identifier; taskId?: Identifier },
+): string {
+  let speechText = "";
+  for (const item of normalizeHistoryEvents(
+    events,
+    references,
+    name => name === "voice" || name === "speech",
+  )) {
+    if (item.event !== "speech") continue;
+    const text = String(item.data?.text || "").trim();
+    if (!text) continue;
+    speechText = speechText && !text.startsWith(speechText) ? speechText + text : text;
+  }
+  return speechText;
 }
 
 /**
@@ -1377,7 +1751,15 @@ export function createDifyEventNormalizer() {
      * 否则会被引用校验直接丢掉，出现「接口有 event=video 但页面不展示」。
      */
     if (event === "video") {
-      const detail = asRecord(data.data) || data;
+      let detail = asRecord(data.data) || data;
+      if (typeof data.data === "string") {
+        try {
+          detail = asRecord(JSON.parse(data.data)) || data;
+        }
+        catch {
+          // 解析不了就保留原样，交给归一化器判空
+        }
+      }
       const payload = normalizeVideoData(detail);
       if (!payload) return null;
       return { event: "video", ...getReferences(data), data: payload };

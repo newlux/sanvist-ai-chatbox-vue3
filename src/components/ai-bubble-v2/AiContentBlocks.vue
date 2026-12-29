@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import type { GuideStepSelectEvent } from "@/api/chat/types";
 import type { Ref } from "vue";
+import type { GuideStepSelectEvent } from "@/api/chat/types";
 import type { AiBlock } from "@/utils/ai-stream/chatStreamParser";
-import { computed, ref, inject, watch } from "vue";
+import { computed, inject, ref, watch } from "vue";
 import { useChatScope } from "@/stores";
 import { expandChartFences, expandMarkdownTables } from "@/utils/ai-stream";
 import AiBlockRenderer from "./AiBlockRenderer.vue";
@@ -115,14 +115,14 @@ const bodyPending = computed(() => Boolean(props.loading)
 const OPTION_BLOCK_TYPES = new Set(["ask-slot", "suggestion", "guide-suggestion", "assistant-navigation"]);
 
 /**
- * 正文里的参考图（image）：与参考资料一样压到正文收尾后再挂载。
+ * 正文里的图片 / 视频（image / video）：按位置等前面的正文打完再挂载。
  *
- * 图片事件往往紧跟在正文后面到达（见 tests/test.log：answer 分段 → image → source），
- * 但图片一旦挂载就会立刻撑高容器、并且自己还会异步加载完 —— 打字机还在一个字一个字
+ * 图片 / 视频事件往往紧跟在正文后面到达（answer 分段 → image/video → source），
+ * 但媒体一旦挂载就会立刻撑高容器、并且自己还会异步加载完 —— 打字机还在一个字一个字
  * 吐正文时，图已经稳稳摆在下面了，观感就是「文字还在长、图先好了」。
- * 压到正文打完再挂载，顺序才是「正文 → 图片 → 参考资料 → 选项」。
+ * 压到前面的正文打完再挂载，顺序才是「正文 → 图片/视频 → 参考资料 → 选项」。
  */
-const MEDIA_BLOCK_TYPES = new Set(["image"]);
+const MEDIA_BLOCK_TYPES = new Set(["image", "video"]);
 
 /**
  * 参考资料（source）：正文打完后再接在正文下方。
@@ -233,16 +233,11 @@ function onBlockTyping(payload?: { id?: string; typing?: boolean }) {
   const id = String(payload?.id || "");
   if (!id) return;
   const typing = Boolean(payload?.typing);
-  if (Boolean(typingMap.value[id]) === typing) return;
+  // 必须按「键是否已存在」判断：历史回看不逐字，AnswerBlock 挂载时只上报一次 false，
+  // 若用 Boolean(typingMap[id]) === typing 会把「未上报(false)」误判成「已经是 false」直接返回，
+  // 导致 itemHasPendingText 永远把 undefined 当「还在打」，后续图片 / 视频等块一直被闸门压住。
+  if (typingMap.value[id] === typing) return;
   typingMap.value = { ...typingMap.value, [id]: typing };
-}
-
-/** 这一项里还有没有正文在打字：answer-group 看组内每个 answer */
-function itemTyping(item: any) {
-  if (item?.type === "answer-group") {
-    return (item.blocks || []).some((block: AiBlock) => Boolean(typingMap.value[block.id]));
-  }
-  return Boolean(typingMap.value[item?.id]);
 }
 
 /**
@@ -252,6 +247,8 @@ function itemTyping(item: any) {
  * 光看「有没有字在打」会把「刚拿到令牌、还没吐字」的段落误判成已经打完。
  */
 const typingGate = inject<{ owner: Ref<string> } | null>("ai-bubble-typing-gate", null);
+/** 气泡级打字机开关：历史回看为 false，未上报的正文块不该继续挡住后面的媒体块 */
+const typewriterOn = inject<Ref<boolean> | null>("ai-bubble-typewriter", null);
 
 /** 某一项里是否还有正文没打完（正在逐字，或刚拿到令牌还没开始吐） */
 function itemHasPendingText(item: any) {
@@ -265,8 +262,12 @@ function itemHasPendingText(item: any) {
     if (!String(block.payload?.content || "").trim()) return false;
     if (typingMap.value[block.id]) return true;
     if (owner && block.id === owner) return true;
-    // 还没上报过状态：先当作还在打（首帧安全），下一帧拿到 false 就会放行
-    return typingMap.value[block.id] === undefined;
+    // 还没上报过状态：只在逐字开着时先当作还在打（首帧安全），
+    // 历史回看不逐字，按已打完放行；下一帧拿到 false 也会放行
+    if (typingMap.value[block.id] === undefined) {
+      return Boolean(typewriterOn?.value) || Boolean(props.loading);
+    }
+    return false;
   });
 }
 
@@ -301,22 +302,23 @@ function isDeferredVisible(block: AiBlock, index: number) {
 }
 
 /**
- * 顺序闸门：第一个「前面还有正文在打字」的表格 / 图表，连同它后面的一切先不渲染，
- * 等文字打完再一次性放出来。后面的段落此时才挂载、才开始自己的打字机，
- * 顺序不会错（不会出现「表格还没出、表格后的文字先冒出来」再被顶下去）。
+ * 顺序闸门：只要前面还有正文在逐字（或刚拿到令牌还没开始吐字），
+ * 它后面的**任何块**（image / video / table / chart / 下一段 message）都先不挂载。
  *
- * 组内的图表由 AnswerGroupBlock 用同一套规则处理（组本身不在这里被压住）。
+ * 这样一次 message 打字机跑完后，紧随其后的图片 / 视频 / 表格等才出现，
+ * 再下一段 message 才挂载并开始自己的打字机 —— 即「message 打完 → 其他块 →
+ * 继续 message 打字机」。之前只压 table / chart，image / video 和后面的正文会
+ * 抢在打字机前面挂载，顺序和阅读节奏就断了。
+ *
+ * 组内图表由 AnswerGroupBlock 用同一套规则处理（组本身不在这里被压住）。
  */
 const visibleItems = computed(() => {
   // 海报模式是静态快照（逐块平铺，等打完字再截图就来不及了）：不做顺序闸门，
   // 否则表格 / 图表会被压住，导出的海报里直接缺一块
   if (props.noAnswerGroup) return renderItems.value;
   const items = renderItems.value;
-  for (let index = 0; index < items.length; index += 1) {
-    const item = items[index];
-    const isMedia = item?.type === "table" || item?.type === "chart";
-    if (!isMedia) continue;
-    if (items.slice(0, index).some(prev => itemTyping(prev))) return items.slice(0, index);
+  for (let index = 1; index < items.length; index += 1) {
+    if (items.slice(0, index).some(prev => itemHasPendingText(prev))) return items.slice(0, index);
   }
   return items;
 });
@@ -422,6 +424,7 @@ watch(
         v-if="item.type === 'answer-group'"
         :blocks="item.blocks"
         :typing-map="typingMap"
+        :typing-owner="typingGate?.owner.value || ''"
         @typing="onBlockTyping"
       />
       <AiBlockRenderer

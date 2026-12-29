@@ -15,7 +15,7 @@ await build({
   entryPoints: [path.join(componentRoot, 'AiContentBlocks.vue')], outfile: path.join(temp, 'content.mjs'),
   bundle: true, platform: 'node', format: 'esm',
   plugins: [{ name: 'vue-regression-fixture', setup(builder) {
-    builder.onResolve({ filter: /^vue$/ }, () => ({ path: path.resolve('node_modules/vue/index.mjs'), external: true }));
+    builder.onResolve({ filter: /^vue$/ }, () => ({ path: pathToFileURL(path.resolve('node_modules/vue/index.mjs')).href, external: true }));
     builder.onResolve({ filter: /^@\// }, args => {
       if (args.path === '@/hooks/useTypewriter') return { path: path.resolve('src/hooks/useTypewriter.ts') };
       return { path: args.path, namespace: 'fixture' };
@@ -52,10 +52,10 @@ const renderer = createRenderer({
   parentNode: node => node.parent,
   nextSibling: node => node.parent?.children[node.parent.children.indexOf(node) + 1] ?? null,
 });
-function mount(t, blocks, loading = false) {
+function mount(t, blocks, loading = false, typewriter = true) {
   const count = ref(0), root = { children: [] }, errors = [];
   const app = renderer.createApp(defineComponent({ setup() {
-    provide('ai-bubble-typewriter', ref(true));
+    provide('ai-bubble-typewriter', ref(typewriter));
     provide('ai-bubble-answer-typing', count);
     return () => h(Content, { blocks: unref(blocks), loading: unref(loading) });
   } }));
@@ -147,5 +147,22 @@ test('流式生成结束后才展示参考和追问，释放显示时不会重�
   assert.equal(Boolean(f.find('guide-suggestion')), true);
   await new Promise(resolve => setTimeout(resolve, 120));
   assert.equal(f.count.value, 0);
+  assert.deepEqual(f.errors, []);
+});
+
+test('历史回看不逐字时，正文后面的图片/视频/来源/追问仍完整展示', async t => {
+  const f = mount(t, [
+    { id: 'a1', type: 'answer', complete: true, payload: { content: '第一段正文' } },
+    { id: 'img', type: 'image', complete: true, payload: { items: [{ url: 'https://example.com/1.png' }] } },
+    { id: 'a2', type: 'answer', complete: true, payload: { content: '第二段正文' } },
+    { id: 'vid', type: 'video', complete: true, payload: { url: 'https://example.com/v.mp4' } },
+    { id: 'src', type: 'source', complete: true, payload: { evidence: [{}] } },
+    { id: 'questions', type: 'guide-suggestion', complete: true, payload: { options: [{ label: '继续' }] } },
+  ], false, false);
+  await nextTick();
+  assert.equal(await waitFor(() => Boolean(f.find('image')), 1000), true, '历史图片不能被顺序闸门压住');
+  assert.equal(Boolean(f.find('video')), true);
+  assert.equal(Boolean(f.find('source')), true);
+  assert.equal(Boolean(f.find('guide-suggestion')), true);
   assert.deepEqual(f.errors, []);
 });

@@ -83,6 +83,8 @@ interface DifyConversation {
 
 interface DifyChatMessage {
   id: Identifier;
+  message_id?: Identifier;
+  messageId?: Identifier;
   conversation_id?: Identifier;
   conversationId?: Identifier;
   inputs?: Record<string, unknown>;
@@ -99,8 +101,23 @@ interface DifyChatMessage {
   created_at?: number;
   createdAt?: number;
   status?: string;
-  /** 历史消息附带的顶层事件序列（新版图表走 event=echarts，不再写进 answer） */
-  events?: Record<string, unknown>[];
+  /** 历史消息附带的顶层事件序列（新版卡片走顶层 event，不再写进 answer；部分网关会存成 JSON 字符串） */
+  events?: Record<string, unknown>[] | string;
+}
+
+/** 历史 events 可能是数组，也可能是整个数组被序列化成 JSON 字符串 */
+function parseHistoryEvents(value: unknown): Record<string, unknown>[] {
+  if (Array.isArray(value)) return value as Record<string, unknown>[];
+  if (typeof value === "string" && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed as Record<string, unknown>[] : [];
+    }
+    catch {
+      return [];
+    }
+  }
+  return [];
 }
 
 /** `[]` 在 JS 里是 truthy，不能用 `a || b` 取附件列表。 */
@@ -125,7 +142,7 @@ function toConversation(item: DifyConversation): Conversation {
 
 function toChatMessage(item: DifyChatMessage): ChatMessage {
   return {
-    id: item.id,
+    id: (item.id ?? item.message_id ?? item.messageId) as ChatMessage["id"],
     conversationId: (item.conversation_id ?? item.conversationId) as ChatMessage["conversationId"],
     inputs: item.inputs || {},
     query: item.query || "",
@@ -135,7 +152,7 @@ function toChatMessage(item: DifyChatMessage): ChatMessage {
     retrieverResources: item.retriever_resources || item.retrieverResources || [],
     createdAt: Number(item.created_at ?? item.createdAt ?? 0),
     status: item.status,
-    events: Array.isArray(item.events) ? item.events : [],
+    events: parseHistoryEvents(item.events),
   };
 }
 
@@ -161,11 +178,16 @@ function toBlockingChatMessageResponse(item: DifyBlockingChatMessageResponse): B
   };
 }
 
-function toCursorPage<T, R>(page: DifyCursorPage<T>, mapper: (item: T) => R): CursorPage<R> {
+function toCursorPage<T, R>(page: DifyCursorPage<T> | T[], mapper: (item: T) => R): CursorPage<R> {
+  // 个别网关会把 { code, data } 剥掉后直接下发消息数组，不再套 { limit, has_more, data } 分页壳
+  if (Array.isArray(page)) {
+    return { limit: page.length, hasMore: false, data: page.map(mapper) };
+  }
+  const rows = Array.isArray(page?.data) ? page.data : [];
   return {
-    limit: Number(page?.limit || 0),
+    limit: Number(page?.limit || rows.length),
     hasMore: Boolean(page?.has_more ?? page?.hasMore),
-    data: Array.isArray(page?.data) ? page.data.map(mapper) : [],
+    data: rows.map(mapper),
   };
 }
 

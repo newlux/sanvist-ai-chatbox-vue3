@@ -13,6 +13,8 @@ const props = defineProps({
    * 组内图表要等它前面的正文打完再出现，与组间表格的闸门是同一套规则。
    */
   typingMap: { type: Object as () => Record<string, boolean>, default: () => ({}) },
+  /** 当前持有打字机令牌的块 id：补上「刚拿到令牌还没吐字」那一帧，避免图表抢跑 */
+  typingOwner: { type: String, default: "" },
 });
 const emit = defineEmits(["typing"]);
 
@@ -31,7 +33,9 @@ const visibleBlocks = computed(() => {
     return false;
   });
   const gateIndex = list.findIndex((block, index) =>
-    block.type === "chart" && list.slice(0, index).some(prev => props.typingMap[prev.id]));
+    block.type === "chart" && list.slice(0, index).some(prev =>
+      Boolean(props.typingMap[prev.id])
+      || (Boolean(props.typingOwner) && props.typingOwner === prev.id)));
   return gateIndex < 0 ? list : list.slice(0, gateIndex);
 });
 </script>
