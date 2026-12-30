@@ -324,7 +324,6 @@ const {
   cancelActiveStream,
 } = useChatSend(chatScope, {
   hideNoviceVoice: false,
-  scene: "GUIDE",
   user: GUIDE_PC_DEVICE_NO,
   getExtraInputs: () => ({ deviceModel: GUIDE_PC_DEVICE_MODEL }),
   // 问答完成、答案文字开始渲染就自动听播（不等 workflow_finished / message_end）：

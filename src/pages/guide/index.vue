@@ -55,7 +55,7 @@ import { markWelcomeDone } from "@/utils/welcome-done";
  *
  * 与首页 / 听汇报的区别：
  * - 独立会话域 "guide"，不与首页主会话互相污染；
- * - 复用首页 useChatSend 对话链路，发送时固定透传 inputs.scene=GUIDE；
+ * - 复用首页 useChatSend 对话链路，发送时透传机型 / 讲解模式等扩展入参；
  * - 每次进入起一轮干净会话（与听汇报一致），返回再进时重新开一轮。
  */
 defineOptions({ name: "AiGuidePage" });
@@ -236,7 +236,6 @@ const isTtsPlaying = computed(() =>
 );
  
 const { sendMessage: sendChatMessage, sendQuickPrompt, sendAskSlotSelection, beginAsrPlaceholder, discardAsrPlaceholder, stopGenerating, cancelActiveStream } = useChatSend(chatScope, {
-  scene: "GUIDE",
   // 发送后强制回底（走 scrollToBottom(true)，不再传 keepScrollOnSend 保留阅读位置）；
   // 回复里的核对卡仍由 focusStepBlock 在卡片出现 / 翻页时顶到对话区最上方（见 onGuideStepOpen）。
   // 机型在「选择体验的设备」页、讲解模式在「选择身份」页，各自写进 store，这里每次发送时现取，

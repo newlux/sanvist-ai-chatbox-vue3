@@ -304,6 +304,9 @@
   "input-hold-to-talk": "按住说话",
   "input-placeholder": "请输入内容",
   "slot-complete-selection": "请完成当前选择",
+  "multi-question-submitted": "已提交",
+  "multi-question-empty-answer": "不选择",
+  "multi-question-step-progress": "问题 {current}/{total}",
   "podcast-quick-nav-alerts": "消异常",
   "podcast-quick-nav-ask": "回问问",
   "qrcode-title": "二维码",
@@ -429,5 +432,6 @@
   "duplex-close": "关闭双工语音",
   "duplex-starting": "正在开启双工语音…",
   "duplex-listening": "我在听...",
-  "duplex-unavailable": "当前设备暂不支持持续语音采集"
+  "duplex-unavailable": "当前设备暂不支持持续语音采集",
+  "multi-question-custom-input": "自定义输入"
 }

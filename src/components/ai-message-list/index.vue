@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { GuideStepSelectEvent } from "@/api/chat/types";
+import type { GuideStepSelectEvent, TaskAttachmentPayload } from '@/api/chat/types';
 import type { TodayListenBroadcast } from "@/api/listen-broadcast/types";
 import type { UiChatMessage } from "@/stores/chat-types";
 import moment from "moment";
@@ -221,6 +221,7 @@ const emit = defineEmits([
   "ask-slot-open",
   "ask-slot-pick",
   "ask-slot-submit",
+  "multi-question-submit",
   "assistant-navigation-open",
   "assistant-navigation-confirm",
   "assistant-callback-open",
@@ -230,6 +231,8 @@ const emit = defineEmits([
   /** 核对卡（新的一步）挂载完成：页面据此把视图滚到这张卡（带 keepPosition 时保持视口不动） */
   "step-card-ready",
   "gantt-open",
+  /** 任务附件卡：payload + 块 id，页面据此跳上传附件页并记住回来回写哪一块 */
+  "attachment-open",
   "tts-click",
   /** 步骤卡让位给小结的瞬间：页面把正在播的最后一步语音停掉 */
   "tts-stop",
@@ -1230,6 +1233,11 @@ function onAskSlotSubmit(payload: unknown) {
   emit("ask-slot-submit", payload);
 }
 
+/** 多问卡片逐题提交：payload 含 interaction 与展示文案，交给页面发送 */
+function onMultiQuestionSubmit(payload: unknown) {
+  emit("multi-question-submit", payload);
+}
+
 /** 跳转确认块（配件助手）：只透传 payload，由页面决定是否开弹框 */
 function onAssistantNavigationOpen(payload) {
   emit("assistant-navigation-open", payload);
@@ -1243,6 +1251,11 @@ function onAssistantNavigationConfirm(payload, action) {
 /** 点调度视图入口卡：整包数据交给页面（存数据 + 跳横屏调度视图） */
 function onGanttOpen(payload) {
   emit("gantt-open", payload);
+}
+
+/** 点任务附件卡：整包数据与块 id 交给页面（跳上传附件页） */
+function onAttachmentOpen(messageId: string | undefined, payload: TaskAttachmentPayload, blockId: string) {
+  emit('attachment-open', payload, blockId, messageId);
 }
 
 function onGuideStepOpen(payload, auto = false) {
@@ -2029,6 +2042,7 @@ watch(
               @ask-slot-open="onAskSlotOpen($event, index)"
               @ask-slot-pick="onAskSlotPick"
               @ask-slot-submit="onAskSlotSubmit"
+              @multi-question-submit="onMultiQuestionSubmit"
               @assistant-navigation-open="onAssistantNavigationOpen"
               @assistant-navigation-confirm="onAssistantNavigationConfirm"
               @assistant-callback-open="emit('assistant-callback-open', $event)"
@@ -2036,6 +2050,7 @@ watch(
               @guide-suggestion-open="onGuideSuggestionOpen"
               @guide-check-step-select="onGuideCheckStepSelect(index, msg, $event)"
               @gantt-open="onGanttOpen"
+              @attachment-open="(payload, blockId) => onAttachmentOpen(msg.id, payload, blockId)"
               @tts-click="onTtsClick(index)"
               @share-click="onShareClick(index, msg)"
               @select-toggle="onSelectToggle(index)"

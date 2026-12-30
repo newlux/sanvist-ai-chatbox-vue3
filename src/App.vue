@@ -9,7 +9,7 @@ import { isWebEnvironment, warmPhoneInfo } from "@/utils/landscape-device";
 import { describeLaunchSources, readBridgeStartupParams, resolveLaunchQuery, subscribeStartupParams } from "@/utils/launch-query";
 import { createLogger } from "@/utils/logger";
 import { isMpaasReady, notifyTokenExpiration, waitForMpaas } from "@/utils/platform/mpaas";
-import { describeRequestAuth, setAuthFailureHandler, setGuestRole, setRequestAuth, setRequestBaseURL } from "@/utils/request";
+import { describeRequestAuth, describeRequestCompanyId, getRequestCompanyId, setAuthFailureHandler, setGuestRole, setRequestAuth, setRequestBaseURL, setRequestCompanyId, setRequestUserId } from "@/utils/request";
 
 import { installContainerBackGuard, setSceneStartupQuery } from "@/utils/scene-navigation";
 
@@ -24,7 +24,19 @@ const logger = createLogger("app");
  * 置空时请求不会带 Authorization 头（见 utils/request 的 getRequestHeaders）。
  * 注意：这串会打进产物，正式上线前需要确认是否保留。
  */
-const LOCAL_AUTHORIZATION_FALLBACK = "bearer 1d63141f-aec3-4e41-bb53-9b6582393a85";
+const LOCAL_AUTHORIZATION_FALLBACK = "Bearer f3f98e78-80ba-4d76-b8c8-9f5d3285dd00";
+
+/**
+ * 本地兜底 companyId：只在宿主启动参数里没带 companyId 时使用。
+ *
+ * 取值优先级：宿主注入（query.companyId）> 本地兜底（这一串）> 空串。
+ * 置空时请求不会带 companyId 头（见 utils/request 的 getRequestHeaders）。
+ * 需要临时切租户联调时改这里即可。
+ */
+const LOCAL_COMPANY_ID_FALLBACK = "69";
+
+/** 宿主和启动参数都未提供 userId 时，用作 COS 请求的 X-User-Id。 */
+const LOCAL_USER_ID_FALLBACK = '47';
 
 type StartupQuery = Record<string, any>;
 
@@ -136,6 +148,41 @@ function readHostAuthorization(): { value: string; path: HostAuthPath } {
   return { value: "", path: "none" };
 }
 
+type HostIdPath =
+  | `query.${string}`
+  | `launch.${string}`
+  | "none";
+
+const HOST_COMPANY_ID_KEYS = ["companyId", "CompanyId", "company_id", "companyid", "COMPANY_ID"] as const;
+
+const HOST_USER_ID_KEYS = ['userId', 'UserId', 'user_id', 'userid', 'USER_ID'] as const;
+
+function pickStartupId(source: StartupQuery, keys: readonly string[]) {
+  for (const key of keys) {
+    const raw = source[key];
+    if (raw == null) continue;
+    const value = String(raw).trim();
+    if (value) return { value, key };
+  }
+  return { value: "", key: "" };
+}
+
+/**
+ * companyId 和 userId 先读取 bridge 启动参数，再读取合并后的 URL / onLaunch 参数。
+ */
+function readHostId(keys: readonly string[], fallbackQuery?: StartupQuery): { value: string; path: HostIdPath } {
+  const bridge = readBridgeStartupParams();
+  const nestedRaw = bridge.query;
+  const nested = nestedRaw && typeof nestedRaw === "object" ? (nestedRaw as StartupQuery) : {};
+  const fromNested = pickStartupId(nested, keys);
+  if (fromNested.value) return { value: fromNested.value, path: `query.${fromNested.key}` };
+  const fromBridge = pickStartupId(bridge, keys);
+  if (fromBridge.value) return { value: fromBridge.value, path: `query.${fromBridge.key}` };
+  const fromQuery = pickStartupId(fallbackQuery || {}, keys);
+  if (fromQuery.value) return { value: fromQuery.value, path: `launch.${fromQuery.key}` };
+  return { value: "", path: "none" };
+}
+
 function initializeSystem(query: StartupQuery, launchOptions?: LaunchOptions) {
   // 调试面板尽早开：后面初始化里的日志也要能收进去
   // 注意 vConsole 是动态 import，面板就绪前打出去的 console 收不进去，
@@ -148,6 +195,12 @@ function initializeSystem(query: StartupQuery, launchOptions?: LaunchOptions) {
   const host = readHostAuthorization();
   const hostAuthorization = host.value;
   const authorization = hostAuthorization || LOCAL_AUTHORIZATION_FALLBACK;
+
+  // companyId 同样：宿主启动参数优先，取不到用 App.vue 本地兜底，两者都没有则置空。
+  const hostCompany = readHostId(HOST_COMPANY_ID_KEYS, query);
+  const hostCompanyId = hostCompany.value;
+  const companyId = hostCompanyId || LOCAL_COMPANY_ID_FALLBACK;
+  const companyIdSource = hostCompanyId ? "host" : companyId ? "local-fallback" : "empty";
 
   /**
    * token 获取流程日志（同步打，不依赖 vConsole 就绪）。
@@ -167,10 +220,21 @@ function initializeSystem(query: StartupQuery, launchOptions?: LaunchOptions) {
     bridgeKeys: Object.keys(readBridgeStartupParams()),
   });
 
+  logger.warn("[companyId] 启动 companyId 流程", {
+    bridgeReady: isMpaasReady(),
+    webEnvironment: isWebEnvironment(),
+    hostPath: hostCompany.path,
+    hostHasCompanyId: Boolean(hostCompanyId),
+    source: companyIdSource,
+    companyId,
+  });
+
   // 联调：面板就绪后再打，否则真机上根本看不到
   void debugReady.then(() => {
-    // 面板加载期间 bridge 可能已经就绪：先补一次 token（幂等），别等 ready 事件
+    // 面板加载期间 bridge 可能已经就绪，先补一次鉴权和身份请求头。
     syncHostAuthorization("debug-console-ready");
+    syncHostCompanyId("debug-console-ready");
+    syncHostUserId();
 
     const sources = describeLaunchSources(launchOptions);
     // 宿主跳转地址 + 三条来源（url / bridge startupParams / onLaunch.query）各自的原样快照
@@ -189,6 +253,13 @@ function initializeSystem(query: StartupQuery, launchOptions?: LaunchOptions) {
       bridgeAuthorization: sources.bridgeAuthorization,
       bridgeQueryType: sources.bridgeQueryType,
     });
+    logger.warn("[companyId] companyId", {
+      source: companyIdSource,
+      hostPath: hostCompany.path,
+      companyId,
+      current: String(systemStore.header.companyId || ""),
+      requestLayer: describeRequestCompanyId(),
+    });
   });
   const lang = String(query.Lang || "zh_CN");
   const country = String(query.country || "");
@@ -204,6 +275,8 @@ function initializeSystem(query: StartupQuery, launchOptions?: LaunchOptions) {
   const baseUrl = String(import.meta.env.VITE_AI_QUESTION_BASE_URL || "");
 
   setRequestAuth(authorization, hostAuthorization ? "host" : authorization ? "local-fallback" : "empty");
+  setRequestCompanyId(companyId, companyIdSource);
+  setRequestUserId(readHostId(HOST_USER_ID_KEYS, query).value || LOCAL_USER_ID_FALLBACK);
   setRequestBaseURL(baseUrl);
   // 联调：确认请求实际打到哪个地址（现在只由 VITE_AI_QUESTION_BASE_URL 决定）
   void debugReady.then(() => {
@@ -215,6 +288,7 @@ function initializeSystem(query: StartupQuery, launchOptions?: LaunchOptions) {
   userStore.setIsVisitor(true);
   systemStore.setHeader({
     Authorization: authorization,
+    companyId,
     Lang: lang,
     Timezone: timezone,
     DemoMode: demoMode,
@@ -236,7 +310,7 @@ function initializeSystem(query: StartupQuery, launchOptions?: LaunchOptions) {
   userStore.setUserId(userId);
   uni.setStorageSync("prevPageName", String(query.pageName || ""));
 
-  return { authorization, baseUrl, lang, version };
+  return { authorization, companyId, baseUrl, lang, version };
 }
 
 /**
@@ -335,7 +409,43 @@ function syncHostAuthorization(reason: string) {
 }
 
 /**
- * 订阅 bridge 就绪，仅用于补 token。
+ * 宿主 companyId 补正（幂等）：bridge 晚到时把启动阶段用的本地兜底换成宿主下发的值，
+ * 请求头与 systemStore.header 一起更新。
+ */
+function syncHostCompanyId(reason: string) {
+  const host = readHostId(HOST_COMPANY_ID_KEYS);
+  const currentCompanyId = getRequestCompanyId();
+  if (!host.value) {
+    logger.debug("[companyId] 补正跳过：宿主未下发 companyId", {
+      reason,
+      current: currentCompanyId,
+      requestLayer: describeRequestCompanyId(),
+    });
+    return;
+  }
+  if (host.value === currentCompanyId) {
+    logger.debug("[companyId] 补正跳过：与当前一致", { reason, hostPath: host.path });
+    return;
+  }
+
+  logger.warn("[companyId] 改用宿主 companyId", {
+    reason,
+    hostPath: host.path,
+    companyId: host.value,
+    previous: currentCompanyId,
+  });
+  setRequestCompanyId(host.value, `late-${reason}`);
+  systemStore.setHeader({ ...systemStore.header, companyId: host.value });
+  logger.warn("[companyId] 补正完成", { reason, requestLayer: describeRequestCompanyId() });
+}
+
+function syncHostUserId() {
+  const { value } = readHostId(HOST_USER_ID_KEYS);
+  if (value) setRequestUserId(value);
+}
+
+/**
+ * 订阅 bridge 就绪，补正鉴权和身份请求头。
  *
  * 必须紧跟 initializeSystem 注册：后面 setLanguage 会 await 远程语言包，
  * 拖到那时才订阅就错过 bridge 就绪事件了（表现为日志里桥参数已有 token、
@@ -343,7 +453,11 @@ function syncHostAuthorization(reason: string) {
  */
 function watchLateAuthorization() {
   // bridge 已就绪时 subscribeStartupParams 会立即回调，未就绪则等 AlipayJSBridgeReady
-  subscribeStartupParams(() => syncHostAuthorization("bridge-ready"));
+  subscribeStartupParams(() => {
+    syncHostAuthorization("bridge-ready");
+    syncHostCompanyId("bridge-ready");
+    syncHostUserId();
+  });
 }
 
 /**

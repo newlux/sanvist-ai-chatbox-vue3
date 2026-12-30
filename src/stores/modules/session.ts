@@ -10,7 +10,9 @@ import {
   getMessages,
   renameConversation,
 } from "@/api/chat";
-import { extractDifyHistoryEventBlocks, extractDifyHistorySpeechText } from "@/utils/ai-stream/dify";
+import { batchPresignCosDownloads } from '@/api/cos';
+import { stripEmergencyTags, stripReportStyleTags, stripRoleTags, stripVoiceStyleTags } from "@/utils/ai-stream";
+import { extractDifyHistoryBlocks, extractDifyHistoryEventBlocks, extractDifyHistorySpeechText } from "@/utils/ai-stream/dify";
 import { normalizeUserTextBreaks } from "@/utils/chat-text";
 import { parseRepairCallbackSummary } from "@/utils/repair-callback";
 import { isPodcastSession } from "@/utils/session-scene";
@@ -101,23 +103,27 @@ export function mapHistoryMessages(
     const messageId = (item?.id ?? null) as Identifier | null;
     const inputs = item?.inputs && typeof item.inputs === "object" ? item.inputs as Record<string, unknown> : {};
     const isAssistantCallback = inputs.entry_type === "assistant_callback";
-    const userText = normalizeUserTextBreaks(item?.query);
+    const userText = normalizeUserTextBreaks(String(item?.query ?? ""));
     // 历史里的回流数据存在 query 上：带 status 的是故障诊断，没有的是快问快答。
     const callbackSummary = isAssistantCallback ? parseRepairCallbackSummary(userText) : null;
     const attachments = mapHistoryAttachments(pickHistoryFileList(item));
-    /**
-     * 历史展示完全以 /proxy/v1/messages 每条消息的 events 为准：
-     * 按每条事件顶层 event 走与实时对话同一套归一化与折叠，tips 不展示；
-     * 不再从 answer 字段解析正文或卡片，保证图文顺序与卡片形态与实时一致。
-     */
+    // 新历史按 events 顺序折叠，旧历史缺少可用事件时回退到 answer。
     const eventBlocks = extractDifyHistoryEventBlocks(item?.events, {
       conversationId: sessionId ?? undefined,
       messageId: messageId ?? undefined,
     });
     const seenCardKeys = new Set<string>();
-    const blocks = eventBlocks
+    const blocks = (eventBlocks.length ? eventBlocks : extractDifyHistoryBlocks(item?.answer))
+      .map((block) => {
+        if (block.type !== "answer") return block;
+        const content = stripEmergencyTags(
+          stripReportStyleTags(stripVoiceStyleTags(stripRoleTags(String(block.payload.content || "")))),
+        );
+        return { ...block, payload: { ...block.payload, content } };
+      })
       .filter((block) => {
-        if (block.type === "answer") return true;
+        if (block.type === "answer") return Boolean(String(block.payload.content).trim());
+        if (block.type === "image" || block.type === "video") return true;
         const payload = { ...block.payload };
         // 标签还原与顶层事件还原可能只在自动展开标记上不同，比较内容时忽略
         delete payload.auto_open;
@@ -240,6 +246,50 @@ export const useSessionStore = defineStore("session", () => {
     return seq !== historyRequestSeq.value || String(chatStore.aiSessionId) !== String(sessionId);
   }
 
+  async function refreshHistoryImages(messages: UiChatMessage[], seq: number, sessionId: Identifier, chatStore: ChatStore) {
+    const slots = new Map<string, ((url: string) => void)[]>();
+
+    function addSlot(key: string, setUrl: (url: string) => void) {
+      if (!key.trim()) return;
+      setUrl('');
+      const setters = slots.get(key);
+      if (setters) setters.push(setUrl);
+      else slots.set(key, [setUrl]);
+    }
+
+    for (const message of messages) {
+      for (const block of message.blocks || []) {
+        if (block.type !== 'image' || !Array.isArray(block.payload.items)) continue;
+        for (const item of block.payload.items) {
+          if (Array.isArray(item?.url) && Array.isArray(item.objectKey)) {
+            const urls = item.url;
+            item.objectKey.forEach((key: unknown, index: number) => {
+              if (typeof key === 'string') addSlot(key, url => { urls[index] = url; });
+            });
+          } else if (typeof item?.objectKey === 'string') {
+            addSlot(item.objectKey, url => { item.url = url; });
+          }
+        }
+      }
+    }
+
+    if (!slots.size) return;
+    const objectKeys = [...slots.keys()];
+    try {
+      const results = await batchPresignCosDownloads(objectKeys);
+      if (isStaleHistory(seq, sessionId, chatStore)) return;
+      if (!Array.isArray(results) || results.length !== objectKeys.length) return;
+      results.forEach((result, index) => {
+        const url = result?.presignedUrl;
+        if (typeof url === 'string' && url.trim()) {
+          slots.get(objectKeys[index])?.forEach(setUrl => setUrl(url));
+        }
+      });
+    } catch {
+      // 重签失败时保留图片占位，历史消息仍可查看。
+    }
+  }
+
   /**
    * 载入某个会话的历史消息（最近一页）。
    * chatStore 由调用方传入：首页和智能体页面各有自己的会话域，
@@ -260,7 +310,8 @@ export const useSessionStore = defineStore("session", () => {
        */
       if (isStaleHistory(seq, sessionId, chatStore)) return;
       const rows = page?.data || [];
-      chatStore.messages = mapHistoryMessages(rows, sessionId, { hideNoviceVoice: chatStore.scope !== "task" });
+      chatStore.messages = mapHistoryMessages(rows, sessionId, { hideNoviceVoice: chatStore.scope !== "task" && chatStore.scope !== "task-pc" });
+      void refreshHistoryImages(chatStore.messages, seq, sessionId, chatStore);
       // 接口按时间正序返回，最早的一条就是下一页的游标
       historyFirstId.value = (rows[0]?.id ?? null) as Identifier | null;
       historyHasMore.value = Boolean(page?.hasMore);
@@ -301,8 +352,9 @@ export const useSessionStore = defineStore("session", () => {
         historyHasMore.value = false;
         return false;
       }
-      const older = mapHistoryMessages(rows, sessionId, { hideNoviceVoice: chatStore.scope !== "task" });
+      const older = mapHistoryMessages(rows, sessionId, { hideNoviceVoice: chatStore.scope !== "task" && chatStore.scope !== "task-pc" });
       chatStore.messages = [...older, ...chatStore.messages];
+      void refreshHistoryImages(chatStore.messages.slice(0, older.length), seq, sessionId, chatStore);
       historyFirstId.value = (rows[0]?.id ?? null) as Identifier | null;
       historyHasMore.value = Boolean(page?.hasMore);
       return true;

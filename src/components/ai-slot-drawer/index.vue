@@ -7,6 +7,7 @@ import ArrowNextIcon from "@/assets/img/slot-drawer-arrow-next.svg";
 import ArrowPrevDisabledIcon from "@/assets/img/slot-drawer-arrow-prev-disabled.svg";
 import ArrowPrevIcon from "@/assets/img/slot-drawer-arrow-prev.svg";
 import CloseIcon from "@/assets/img/slot-drawer-close.svg";
+import { stripOptionPrefix } from "@/utils/option-label";
 
 /**
  * 多选项追问卡片（设计稿 2667:3284「进入拆装」底部 375×430 白板）。
@@ -71,6 +72,12 @@ const isTextStep = computed(() => currentSlot.value?.input_type === "text");
  * 与 ai问问 的多选题（一次提交所有题）区分开。
  */
 const isStepForm = computed(() => props.slots.some(slot => Boolean(slot?.input_type)));
+/**
+ * 多问题卡：服务端一次性下发整组 `slots`。
+ * 与上面的作业协同「填空题表单」区分开——多问题卡的选择题按下面的规则自动切题，
+ * 填空题仍保留原来的「确认提交进入下一步」。
+ */
+const isMultiQuestionCard = computed(() => props.slots.length > 1);
 /** 填空题的输入内容（按题存） */
 const currentTextAnswer = computed({
   get: () => textAnswers.value[currentSlotName.value] || "",
@@ -188,8 +195,27 @@ const hasInvalidRange = computed(() => minSelect.value > maxSelect.value);
 const hasRemark = computed(() => Boolean(currentRemark.value.trim()));
 /** 单题单选：点一下就是答案，直接提交 */
 const tapToSubmit = computed(() => !showPagination.value && !isMultiple.value);
-/** 自定义输入也算作答，所以要留着提交入口（多选/多题时本来就有底部操作栏） */
-const showActions = computed(() => !tapToSubmit.value || remarkEditing.value || hasRemark.value);
+/** 当前题是否已经作答：决定「确认提交」什么时候出现 */
+const hasCurrentAnswer = computed(() => {
+  const slot = currentSlot.value;
+  if (!slot) return false;
+  if (slot.input_type === "text") return Boolean(String(textAnswers.value[slot.slot_name] || "").trim());
+  return selectedIds.value.length > 0 || hasRemark.value;
+});
+/**
+ * 确认按钮的显示规则：
+ * - 单题单选：没有确认按钮，点选即提交（有「其他输入」时才需要提交入口）；
+ * - 单题多选：至少选了一项才出现确认按钮；
+ * - 多问题卡：中间选择题不显示按钮，靠单选自动进下一题 / 多选点箭头切题；
+ *   最后一题选中后才出现按钮；中间的填空题沿用「确认进入下一步」。
+ */
+const showSubmit = computed(() => {
+  if (tapToSubmit.value) return remarkEditing.value || hasRemark.value;
+  if (isMultiQuestionCard.value && !isLastSlot.value && currentSlot.value?.input_type !== "text") return false;
+  return hasCurrentAnswer.value || remarkEditing.value || hasRemark.value;
+});
+/** 操作栏：翻页箭头始终跟着多问题卡走；确认按钮按上面的规则出现 */
+const showActions = computed(() => showPagination.value || showSubmit.value || remarkEditing.value || hasRemark.value);
 const isCurrentSelectionValid = computed(() => {
   const slot = currentSlot.value;
   if (!slot || hasInvalidRange.value) return false;
@@ -206,6 +232,7 @@ const canSubmitSelection = computed(() => isCurrentSelectionValid.value);
 
 /** 提交按钮点击：未满足要求时只提示；多步骤表单里先进入下一步，最后一步才提交 */
 function onSubmitTap() {
+  clearAdvanceTimer();
   if (!canSubmitSelection.value) {
     validateCurrentSlot();
     return;
@@ -221,6 +248,7 @@ const labelText = computed(() => String(currentSlot.value?.description || "").tr
 const questionText = computed(() => String(currentSlot.value?.title || "").trim() || t("slot-device-question"));
 
 let submitTimer: ReturnType<typeof setTimeout> | null = null;
+let advanceTimer: ReturnType<typeof setTimeout> | null = null;
 
 function clearSubmitTimer() {
   if (!submitTimer) return;
@@ -228,8 +256,26 @@ function clearSubmitTimer() {
   submitTimer = null;
 }
 
+function clearAdvanceTimer() {
+  if (!advanceTimer) return;
+  clearTimeout(advanceTimer);
+  advanceTimer = null;
+}
+
+/** 多问题卡里的中间单选：选中态亮一下再翻到下一题，不提交整张卡 */
+function advanceAfterSelection() {
+  clearAdvanceTimer();
+  advanceTimer = setTimeout(() => {
+    advanceTimer = null;
+    const slot = currentSlot.value;
+    if (!props.visible || !slot || isLastSlot.value || !isSlotAnswered(slot)) return;
+    currentIndex.value += 1;
+  }, 180);
+}
+
 watch(() => props.visible, (visible) => {
   clearSubmitTimer();
+  clearAdvanceTimer();
   remarkEditing.value = false;
   if (!visible || !props.slots.length) return;
   currentIndex.value = 0;
@@ -238,7 +284,10 @@ watch(() => props.visible, (visible) => {
   remarks.value = {};
 });
 
-onBeforeUnmount(clearSubmitTimer);
+onBeforeUnmount(() => {
+  clearSubmitTimer();
+  clearAdvanceTimer();
+});
 
 function optionKey(option: AskSlotOption) {
   return option.value;
@@ -278,6 +327,7 @@ function selectOption(option: AskSlotOption) {
     const next = isSelected(option) ? [] : [key];
     selections.value = { ...selections.value, [slot.slot_name]: next };
     if (next.length && tapToSubmit.value) submitAfterSelection();
+    else if (next.length && isMultiQuestionCard.value && !isLastSlot.value && !isMultiple.value) advanceAfterSelection();
     return;
   }
 
@@ -290,6 +340,7 @@ function selectOption(option: AskSlotOption) {
   if (!isMultiple.value) {
     selections.value = { ...selections.value, [slot.slot_name]: [key] };
     if (tapToSubmit.value) submitAfterSelection();
+    else if (isMultiQuestionCard.value && !isLastSlot.value && slot.input_type !== "text") advanceAfterSelection();
     return;
   }
   if (current.length >= maxSelect.value) {
@@ -326,17 +377,19 @@ function validateCurrentSlot() {
 }
 
 function previousSlot() {
+  clearAdvanceTimer();
   if (currentIndex.value > 0) {
     currentIndex.value -= 1;
   }
 }
 
 function nextSlot() {
+  clearAdvanceTimer();
   if (!validateCurrentSlot() || isLastSlot.value) return;
   currentIndex.value += 1;
 }
 
-/** 多步骤表单的答案：按题目顺序收集（选择题用选项文案、多选用「、」分隔，填空题用输入文本） */
+/** 多步骤表单的答案：按题目顺序收集（选择题用选项文案、多选用「，」分隔，填空题用输入文本） */
 function buildStepAnswers() {
   return props.slots
     .map((slot) => {
@@ -348,15 +401,16 @@ function buildStepAnswers() {
       const chosen = selections.value[name] || [];
       const labels = slot.options
         .filter(option => chosen.includes(optionKey(option)))
-        .map(option => option.label || option.value);
-      const remark = String(remarks.value[name] || "").trim();
-      return { question, answer: [labels.join("、"), remark].filter(Boolean).join("、") };
+        .map(option => stripOptionPrefix(option.label || option.value));
+      const remark = stripOptionPrefix(String(remarks.value[name] || "").trim());
+      return { question, answer: [labels.join("，"), remark].filter(Boolean).join("，") };
     })
     .filter(item => item.answer);
 }
 
 function submit() {
   clearSubmitTimer();
+  clearAdvanceTimer();
   if (!validateCurrentSlot()) return;
   const invalidSlot = props.slots.find(slot => !isSlotAnswered(slot));
   if (invalidSlot) {
@@ -381,6 +435,7 @@ function submit() {
 
 function close() {
   clearSubmitTimer();
+  clearAdvanceTimer();
   emit("close");
 }
 
@@ -501,12 +556,14 @@ watch(
       </view>
       <view v-else class="slot-drawer__nav slot-drawer__nav--placeholder" aria-hidden="true" />
       <view
+        v-if="showSubmit"
         class="slot-drawer__submit"
         :class="{ 'slot-drawer__submit--disabled': !canSubmitSelection }"
         @tap="onSubmitTap"
       >
         {{ t("slot-confirm-submit") }}
       </view>
+      <view v-else class="slot-drawer__nav slot-drawer__nav--placeholder" aria-hidden="true" />
     </view>
 
     <text class="slot-drawer__hint">

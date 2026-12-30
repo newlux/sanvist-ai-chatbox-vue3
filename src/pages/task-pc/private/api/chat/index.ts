@@ -88,6 +88,8 @@ interface DifyChatMessage {
   inputs?: Record<string, unknown>;
   query?: string;
   answer?: string;
+  /** 新版链路历史消息的组件事件数组（正文 + 组件按顺序），旧消息没有。 */
+  events?: unknown;
   message_files?: ChatMessage["messageFiles"];
   /** 兼容部分网关已经转成 camelCase 的返回。 */
   messageFiles?: ChatMessage["messageFiles"];
@@ -128,6 +130,7 @@ function toChatMessage(item: DifyChatMessage): ChatMessage {
     inputs: item.inputs || {},
     query: item.query || "",
     answer: item.answer || "",
+    events: item.events,
     messageFiles: firstNonEmptyList(item.message_files, item.messageFiles, item.files),
     feedback: item.feedback || null,
     retrieverResources: item.retriever_resources || item.retrieverResources || [],

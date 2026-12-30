@@ -46,6 +46,11 @@ let authorization = "";
 /** 这份 token 从哪来：host / local-fallback / late-<原因>，只用于日志排查 */
 let authorizationSource = "";
 let guestRole = "";
+/** 全局 companyId 请求头：由 App.vue 启动时按「宿主启动参数 > 本地兜底」写入 */
+let companyId = "";
+let requestUserId = '';
+/** companyId 来源：host / local-fallback / late-<原因>，只用于日志排查 */
+let companyIdSource = "";
 let baseURL = import.meta.env.VITE_AI_QUESTION_BASE_URL;
 
 /**
@@ -118,6 +123,46 @@ export function getRequestBaseURL() {
 }
 
 /**
+ * 写入全局 companyId（请求头 `companyId` 的值），由 App.vue 启动时写入。
+ * 取值优先级：宿主启动参数 > App.vue 本地兜底配置 > 空串；为空时不带这个头。
+ */
+export function setRequestCompanyId(value: string, source = "") {
+  const next = String(value || "").trim();
+  const previous = companyId;
+  companyId = next;
+  if (source) companyIdSource = source;
+  if (next === previous) return;
+  logger.warn("[companyId] 写入 companyId", {
+    source: companyIdSource || "unknown",
+    hasCompanyId: Boolean(next),
+    companyId: next,
+  });
+}
+
+/** 当前生效的 companyId（= 全局 companyId 头的值） */
+export function getRequestCompanyId() {
+  return companyId;
+}
+
+/** App.vue 注入 COS 请求使用的用户 ID。 */
+export function setRequestUserId(value: string) {
+  requestUserId = value.trim();
+}
+
+export function getRequestUserId() {
+  return requestUserId;
+}
+
+/** companyId 现状（请求层排查「到底带没带、用的哪份」时用） */
+export function describeRequestCompanyId() {
+  return {
+    hasCompanyId: Boolean(companyId),
+    companyId,
+    source: companyIdSource || "unknown",
+  };
+}
+
+/**
  * 合并请求头：**头名大小写不敏感**（HTTP 规范如此）。
  *
  * 之前用对象展开，`Guest-Role`（这里注入的）和调用方传的 `guest-role`（工作流按身份覆盖）
@@ -171,12 +216,14 @@ function applyBagEnvHeader(headers: Record<string, string>) {
 
 /**
  * 统一请求头：JSON / 上传 / SSE（fetch 与 XHR）都走这里。
- * Authorization、Guest-Role、env 都从这里出，调用方不用各自拼。
+ * Authorization、companyId、Guest-Role、env 都从这里出，调用方不用各自拼。
  */
 export function getRequestHeaders(headers: Record<string, string> = {}) {
   const base: Record<string, string> = getVehicleHttpHeaders();
   // token 只由 App.vue 初始化时写入（宿主 query 里的 Authorization，取不到用本地配置），为空就不带头
   if (authorization) base.Authorization = authorization;
+  // companyId 同样由 App.vue 写入（宿主 query 里的 companyId，取不到用本地配置），为空就不带头
+  if (companyId) base.companyId = companyId;
   if (guestRole) base["Guest-Role"] = guestRole;
   // 调用方显式传的（如工作流的 Guest-Role）覆盖全局身份，且不会产生重名头
   return applyBagEnvHeader(mergeHeaders(mergeHeaders(base, headers), getVehicleHttpHeaders()));

@@ -393,7 +393,7 @@ test('顶层 event=slot 的 response_language 按 selection 单多选，label �
     data: { slot_name: 'other', options: [option] },
   }), null);
 });
-test('顶层 event=ask 的 label 展示、value 提交，input 占位与选项一起落在 ask_slot', () => {
+test('顶层 event=ask 的 label 展示、label 提交，input 占位与选项一起落在 ask_slot', () => {
   const normalize = createDifyEventNormalizer();
   const option = { label: '显示文案', value: 'submit_me' };
   const event = normalize({
@@ -415,8 +415,8 @@ test('顶层 event=ask 的 label 展示、value 提交，input 占位与选项�
   assert.equal(event.data.has_input, true);
   assert.equal(event.data.placeholder, '或输入自定义处理方式');
   assert.deepEqual(event.data.options, [option]);
-  // 选中项提交 value，而不是展示用的 label
-  assert.equal(buildAskSlotQuery({ slot: event.data, selectedOptions: [option] }), 'submit_me');
+  // 选中项提交展示用 label（如「确认」），而不是后端编码 value（如 confirm）
+  assert.equal(buildAskSlotQuery({ slot: event.data, selectedOptions: [option] }), '显示文案');
   // 输入框确认走同一条 submit 链路：无选中项时只发 remark 文本
   assert.equal(buildAskSlotQuery({ slot: event.data, selectedOptions: [], remark: '自定义处理方式' }), '自定义处理方式');
   const snapshot = applyEventToBlocks([], event);
@@ -498,20 +498,20 @@ await build({
   } }],
 });
 const { useAssistantNavigation } = await load('navigation.mjs');
-test('共享执行：配件弹层及维修确认/直接进入都执行在当前助手', () => {
+test('共享执行：配件弹层及维修确认/直接进入都执行在当前助手', async () => {
   globalThis.navCalls = [];
   const prompts = [];
   const nav = useAssistantNavigation(query => prompts.push(query));
   const parts = { target: 'parts_assistant', intent: 'ENTER_ASSISTANT' };
   nav.onAssistantNavigationOpen(parts);
   assert.equal(nav.assistantNavigationVisible.value, true);
-  nav.onAssistantNavigationConfirm(parts);
+  await nav.onAssistantNavigationConfirm(parts);
   assert.equal(globalThis.navCalls[0][0], 'parts');
   const repair = { target: 'maintenance_assistant', intent: 'MAINT_FAULT_CODE' };
-  nav.onAssistantNavigationConfirm(repair);
+  await nav.onAssistantNavigationConfirm(repair);
   assert.deepEqual(prompts, ['确认进入维修助理']);
   assert.equal(globalThis.navCalls.length, 1);
-  nav.onAssistantNavigationConfirm({ ...repair, intent: 'ENTER_ASSISTANT', sessionId: 's1', conversationId: 'c1', context: { deviceid: 'd1', query: '设备无法启动' } });
+  await nav.onAssistantNavigationConfirm({ ...repair, intent: 'ENTER_ASSISTANT', sessionId: 's1', conversationId: 'c1', context: { deviceid: 'd1', query: '设备无法启动' } });
   assert.equal(globalThis.navCalls[1][0], 'callback');
   const [kind, options] = globalThis.navCalls[2];
   assert.equal(kind, 'repair');
@@ -520,7 +520,7 @@ test('共享执行：配件弹层及维修确认/直接进入都执行在当前�
   assert.equal(options.question, '设备无法启动');
   options.onFallback();
   assert.deepEqual(globalThis.navCalls[3], ['context', { deviceid: 'd1', query: '设备无法启动', userId: 'user-1', sessionId: 's1', conversationId: 'c1' }]);
-  nav.onAssistantNavigationConfirm({ ...repair, intent: 'UNKNOWN' });
+  await nav.onAssistantNavigationConfirm({ ...repair, intent: 'UNKNOWN' });
   assert.equal(globalThis.navCalls.length, 4);
   delete globalThis.navCalls;
 });

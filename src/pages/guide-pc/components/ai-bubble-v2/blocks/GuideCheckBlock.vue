@@ -571,7 +571,7 @@ function resolveRootElement(): HTMLElement | null {
 .guide-check-block__progress-fill {
   height: 100%;
   border-radius: 2rpx;
-  background: #2c6be4;
+  background: #0088ff;
   transition: margin-left 0.24s ease;
 }
 
@@ -845,7 +845,7 @@ function resolveRootElement(): HTMLElement | null {
   }
 
   .guide-check-block__progress-fill {
-    background: #4c8dff;
+    background: #0088ff;
   }
 
   .guide-check-block__step-title,

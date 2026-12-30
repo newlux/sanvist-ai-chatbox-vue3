@@ -17,7 +17,7 @@ await build({
   plugins: [{ name: 'vue-regression-fixture', setup(builder) {
     builder.onResolve({ filter: /^vue$/ }, () => ({ path: pathToFileURL(path.resolve('node_modules/vue/index.mjs')).href, external: true }));
     builder.onResolve({ filter: /^@\// }, args => {
-      if (args.path === '@/hooks/useTypewriter') return { path: path.resolve('src/hooks/useTypewriter.ts') };
+      if (args.path === '@/hooks/useTypewriter') return { path: path.resolve('src/hooks/useTypewriter.ts'), namespace: 'local-ts' };
       return { path: args.path, namespace: 'fixture' };
     });
     builder.onResolve({ filter: /ChartBlock\.vue$/ }, () => ({ path: 'chart', namespace: 'fixture' }));
@@ -28,6 +28,9 @@ await build({
           : args.path === 'renderer'
             ? `import {h} from 'vue';export default {props:['block'],setup:p=>()=>h('div',{'data-block':p.block.type},p.block.id)};`
             : `import {h} from 'vue';export default {props:['content'],setup:p=>()=>h('text',{},p.content)};`,
+    }));
+    builder.onLoad({ filter: /.*/, namespace: 'local-ts' }, async args => ({
+      contents: await readFile(args.path, 'utf8'), loader: 'ts', resolveDir: path.dirname(args.path),
     }));
     builder.onLoad({ filter: /\.vue$/ }, async args => {
       const { descriptor } = parse(await readFile(args.path, 'utf8'), { filename: args.path });
@@ -81,7 +84,7 @@ test('参考资料位于两段正文之间时，正文完成后显示参考资�
   assert.equal(Boolean(f.find('guide-suggestion')), true);
 });
 
-for (const type of ['image', 'guide-suggestion']) {
+for (const type of ['image', 'video', 'guide-suggestion']) {
   test(`${type} 夹在两段正文之间时，不改变正文实例或阻塞参考资料`, async t => {
     const f = mount(t, [
       { id: 'a1', type: 'answer', complete: true, payload: { content: '甲' } },

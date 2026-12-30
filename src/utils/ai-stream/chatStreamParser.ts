@@ -8,8 +8,10 @@ export type AiBlockType = "answer" | "tips" | "think" | "suggestion" | "ask-slot
   | "guide-check" | "guide-lead" | "chart" | "table" | "metric" | "image" | "video" | "source" | "status" | "tool_call" | "error"
   // assistant-navigation 解析层一直在产出（历史/流式都走它），之前漏在联合类型里导致两处 TS 报错；
   // gantt 是调度视图入口卡（scene=task / type=gantt）；
-  // report-card 是听汇报入口卡（<WORK_REPORT> 标签命中后由 useChatSend 追加，不再自动跳播报页）。
-  | "assistant-navigation" | "gantt" | "voice" | "report-card";
+  // report-card 是听汇报入口卡（<WORK_REPORT> 标签命中后由 useChatSend 追加，不再自动跳播报页）；
+  // attachment 是任务协同的任务附件卡（scene=task / type=attachment）；
+  // multi-question 是任务协同的多问卡片（scene=task / type=multi_question）。
+  | "assistant-navigation" | "gantt" | "voice" | "report-card" | "attachment" | "multi-question";
 
 /** 深度思考步骤：由 status 事件按 node 聚合而来 */
 export interface ThinkStep {
@@ -143,7 +145,7 @@ function mergeAnswerContent(previous: string, chunk: string, replace: boolean) {
   if (replace) return chunk;
   const base = previous.trim();
   // 重放常常带一个前导换行（协议换行 / 段落分隔），先削掉再比
-  if (base.length >= 8 && chunk.trimStart().startsWith(base)) return chunk;
+  if (base.length >= 8 && chunk.replace(/^\s+/, "").startsWith(base)) return chunk;
   return `${previous}${chunk}`;
 }
 
@@ -178,6 +180,8 @@ const FINAL_REPLY_BLOCK_TYPES = new Set<AiBlockType>([
   "guide-check",
   "guide-suggestion",
   "ask-slot",
+  "multi-question",
+  "attachment",
   "table",
   "chart",
   "gantt",
@@ -206,6 +210,8 @@ const TOP_LEVEL_CARD_BLOCK_TYPES = new Set<AiBlockType>([
   "guide-check",
   "guide-lead",
   "ask-slot",
+  "multi-question",
+  "attachment",
   "assistant-navigation",
   "voice",
 ]);
@@ -324,6 +330,22 @@ function reduceEventToBlocks(
       return {
         ...base,
         blocks: upsertBlock(blocks, stablePayloadId("ask-slot", [slotName], slotIndex), "ask-slot", event.data, true),
+        receivedContent: true,
+      };
+    }
+    case "multi_question": {
+      const componentId = String(event.data.id || "").trim();
+      if (!componentId) return base;
+      const questionIndex = blocks.filter(block => block.type === "multi-question").length;
+      return {
+        ...base,
+        blocks: upsertBlock(
+          blocks,
+          stablePayloadId("multi-question", [componentId], questionIndex),
+          "multi-question",
+          event.data,
+          true,
+        ),
         receivedContent: true,
       };
     }
@@ -573,6 +595,23 @@ function reduceEventToBlocks(
         receivedContent: true,
       };
     }
+    case "attachment": {
+      const requirements = Array.isArray(event.data?.attachments) ? event.data.attachments : [];
+      if (!requirements.length) return base;
+      const componentId = String(event.data?.id || "").trim();
+      const attachmentIndex = blocks.filter(block => block.type === "attachment").length;
+      return {
+        ...base,
+        blocks: upsertBlock(
+          blocks,
+          stablePayloadId("attachment", componentId ? [componentId] : [], attachmentIndex),
+          "attachment",
+          event.data,
+          true,
+        ),
+        receivedContent: true,
+      };
+    }
     case "assistant_navigation": {
       // 跳转确认（维修助理）：一条回复只保留一个确认块，重复下发时覆盖同一块。
       // SSE 顶层引用要映射进 payload（conversation_id → sessionId，message_id → conversationId），
@@ -675,20 +714,16 @@ function reduceEventToBlocks(
     }
     case "image": {
       const items = Array.isArray(event.data?.items) ? event.data.items : [];
-      const lastBlock = blocks[blocks.length - 1];
-      /**
-       * 顶层 `event=image` 可能逐张下发。与老标签路径「相邻 image 块之间无正文时合并成
-       * 一个连续轮播」保持一致：当前块序列末尾就是图片块说明中间没有正文，直接并进去；
-       * 已有相同 chunk_id 由 upsertImageBlocks 去重。
-       */
-      if (lastBlock?.type === "image") {
-        return {
-          ...base,
-          blocks: upsertImageBlocks(blocks, lastBlock.id, items, 0),
-          receivedContent: true,
-        };
-      }
       const imageIndex = blocks.filter(block => block.type === "image").length;
+      const isGrouped = items.some(item => Array.isArray((item as Record<string, unknown>)?.url));
+      if (isGrouped) {
+        // 分组媒体帧按到达位置展示，允许同一附件出现在不同段落。
+        return { ...base, blocks: upsertBlock(blocks, `image-media-${imageIndex}`, "image", event.data, true), receivedContent: true };
+      }
+      const lastBlock = blocks[blocks.length - 1];
+      if (lastBlock?.type === "image" && !lastBlock.id.startsWith("image-media-")) {
+        return { ...base, blocks: upsertImageBlocks(blocks, lastBlock.id, items, imageIndex), receivedContent: true };
+      }
       /**
        * 图片块的稳定 id 只按「首张图的 chunk_id」生成，而不是用全部 chunk_id 拼一串。
        *
@@ -703,7 +738,10 @@ function reduceEventToBlocks(
        * 首图块；再在下方把本次 items 合并进去（去重），保持原块位置、不新增到 source 之后。
        */
       const firstChunkId = String((items[0] as Record<string, unknown> | undefined)?.chunk_id || "").trim();
-      const imageId = stablePayloadId("image", firstChunkId ? [firstChunkId] : [], imageIndex);
+      const baseImageId = stablePayloadId("image", firstChunkId ? [firstChunkId] : [], imageIndex);
+      const imageId = blocks.some(block => block.id === baseImageId)
+        ? `image-occurrence-${imageIndex}`
+        : baseImageId;
       return {
         ...base,
         blocks: upsertImageBlocks(blocks, imageId, items, imageIndex),
@@ -712,7 +750,7 @@ function reduceEventToBlocks(
     }
     case "video": {
       const videoIndex = blocks.filter(block => block.type === "video").length;
-      const videoId = stablePayloadId("video", [event.data?.chunk_id], videoIndex);
+      const videoId = Array.isArray(event.data?.items) ? `video-media-${videoIndex}` : stablePayloadId("video", [event.data?.chunk_id], videoIndex);
       return {
         ...base,
         blocks: upsertBlock(blocks, videoId, "video", event.data, true),

@@ -21,9 +21,6 @@ import { navigateToScene } from "@/utils/scene-navigation";
 
 const logger = createLogger("chat");
 
-/** TEST 是任务协同当前下发的场景标识（TASK 是早期标识，历史会话仍按任务协同归类，见 utils/session-scene） */
-type ChatScene = "ASK" | "GUIDE" | "TASK" | "TEST" | "TEST_TASK" | "PODCAST";
-
 function isAbortError(error: unknown) {
   if (!error) return false;
   const err = error as { name?: string; message?: string };
@@ -302,11 +299,6 @@ function resolveEmergencyTurn(
 }
 
 export function useChatSend(scope?: string, handlers?: {
-  /**
-   * 页面明确指定的 Dify 场景；未指定时默认为 ASK。
-   * 传函数时每次发送现取：听播页会按「普通播报问答 / 异常列表语音操作」切换场景。
-   */
-  scene?: ChatScene | (() => ChatScene);
   /** 页面指定的 Dify user，未指定时使用当前登录用户。 */
   user?: string;
   onReportQa?: (answer: string) => void;
@@ -388,12 +380,6 @@ export function useChatSend(scope?: string, handlers?: {
   function shouldHideNoviceVoice() {
     if (handlers?.hideNoviceVoice === false) return false;
     return userStore.operatorRole?.roleKey === "novice_operator";
-  }
-
-  /** 每次发送时现取场景：页面可以按当前所处视图决定走哪套后端分支。 */
-  function resolveScene(): ChatScene {
-    const value = handlers?.scene;
-    return (typeof value === "function" ? value() : value) ?? "ASK";
   }
 
   /**
@@ -565,17 +551,15 @@ export function useChatSend(scope?: string, handlers?: {
   }
 
   function createChatRequest(content: string, files: ChatFile[], extraInputs: Record<string, unknown> = {}) {
-    const scene = resolveScene();
     return {
       query: content,
       // Dify 要求 user 非空；游客态（未选角色 / 已清空）统一用占位标识，
       // 口径与 /files/upload、反馈接口一致。
       user: String(handlers?.user || userStore.userId || "guest"),
       conversationId: chatStore.aiSessionId,
-      // 车载任务协同固定只传这两个 inputs，设备身份通过 user 和请求头传递。
+      // 指导页固定只传 deviceModel，设备身份通过 user 和请求头传递。
       inputs: {
         deviceModel: String(handlers?.getExtraInputs?.().deviceModel || ""),
-        scene,
       },
       files,
     };

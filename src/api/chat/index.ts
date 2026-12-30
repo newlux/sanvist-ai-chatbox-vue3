@@ -101,23 +101,8 @@ interface DifyChatMessage {
   created_at?: number;
   createdAt?: number;
   status?: string;
-  /** 历史消息附带的顶层事件序列（新版卡片走顶层 event，不再写进 answer；部分网关会存成 JSON 字符串） */
-  events?: Record<string, unknown>[] | string;
-}
-
-/** 历史 events 可能是数组，也可能是整个数组被序列化成 JSON 字符串 */
-function parseHistoryEvents(value: unknown): Record<string, unknown>[] {
-  if (Array.isArray(value)) return value as Record<string, unknown>[];
-  if (typeof value === "string" && value.trim()) {
-    try {
-      const parsed = JSON.parse(value);
-      return Array.isArray(parsed) ? parsed as Record<string, unknown>[] : [];
-    }
-    catch {
-      return [];
-    }
-  }
-  return [];
+  /** 历史事件的信封由 Dify 历史解析器统一解包。 */
+  events?: unknown;
 }
 
 /** `[]` 在 JS 里是 truthy，不能用 `a || b` 取附件列表。 */
@@ -152,7 +137,7 @@ function toChatMessage(item: DifyChatMessage): ChatMessage {
     retrieverResources: item.retriever_resources || item.retrieverResources || [],
     createdAt: Number(item.created_at ?? item.createdAt ?? 0),
     status: item.status,
-    events: parseHistoryEvents(item.events),
+    events: item.events,
   };
 }
 
@@ -360,13 +345,19 @@ export function getTextToSpeech(conversationId: Identifier, messageId: Identifie
   return request.get<TextToSpeechResult>(`/chat/tts/${conversationId}/${messageId}`).json();
 }
 
+/** 对话附件默认上传地址（代理 Dify /v1/files/upload） */
+export const CHAT_FILE_UPLOAD_PATH = "/proxy/v1/files/upload";
+
 /**
  * 对话附件上传。契约：multipart 字段名固定为 `file`，`user` 走表单字段且不能为空。
  * 返回的 id 作为 Dify `/chat-messages` 的 files[].upload_file_id
  *（transfer_method=local_file）。
+ *
+ * `path` 可覆盖上传地址：独立附件上传页走 COS（tools/cos/upload），
+ * 对话输入栏等场景不传，仍走默认网关。
  */
-export function uploadChatFile(params: UploadChatFileParams) {
-  return request.upload<ChatFileUploadResult>("/proxy/v1/files/upload", {
+export function uploadChatFile(params: UploadChatFileParams, path = CHAT_FILE_UPLOAD_PATH) {
+  return request.upload<ChatFileUploadResult>(path, {
     filePath: params.filePath,
     file: params.file,
     name: "file",

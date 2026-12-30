@@ -1,5 +1,22 @@
 import type { AiBlock } from "./chatStreamParser";
-import type { AskSlotOption, AskSlotPayload, ChatResponseMode, ChatStreamEvent, Identifier, ProtocolEvent, SendChatMessageParams } from "@/api/chat/types";
+import type {
+  AskSlotOption,
+  AskSlotPayload,
+  ChatInteraction,
+  ChatResponseMode,
+  ChatStreamEvent,
+  Identifier,
+  InteractionInput,
+  InteractionOption,
+  MultiQuestionPayload,
+  MultiQuestionStep,
+  ProtocolEvent,
+  SendChatMessageParams,
+  TaskAttachmentPayload,
+  TaskAttachmentQueryFile,
+  TaskAttachmentQueryPayload,
+  TaskAttachmentRequirement,
+} from "@/api/chat/types";
 import { createLogger } from "@/utils/logger";
 import { applyEventToBlocks } from "./chatStreamParser";
 import { parseReportStyleTag } from "./report-style-tag";
@@ -31,7 +48,7 @@ export interface DifyChatMessagesRequest {
   /** Dify 要求非空，用于标识同一用户的会话。 */
   user: string;
   inputs: Record<string, unknown>;
-  query: string;
+  query?: string;
   response_mode: ChatResponseMode;
   /** 空字符串代表开启一轮新会话；后续请求传服务端返回的 conversation_id。 */
   conversation_id: Identifier | "";
@@ -39,6 +56,8 @@ export interface DifyChatMessagesRequest {
     | { type: string; transfer_method: "local_file"; upload_file_id: string }
     | { type: string; transfer_method: "remote_url"; url: string }
   >;
+  /** 交互协议字段：无组件操作为 null；多问卡片操作为本次作答的 interaction 数组 */
+  interaction: ChatInteraction | ChatInteraction[] | null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -83,7 +102,7 @@ function parseAskSlotPayload(value: Record<string, unknown>): AskSlotPayload | n
  * 顶层 event=ask：新版 /chat-messages 把追问卡直接放在事件的 data 里，不再塞进 answer 的
  * `<COMPONENT type="slot">` 标签。归一成 ask_slot 后，展示 / 点选提交 / 输入框提交
  * 全部复用既有链路，气泡不用改结构。
- * - data.options[]：label 展示、value 提交（submit_value 让提交侧按 value 取值）；
+ * - data.options[]：label 展示、label 提交（点击确认/取消等选项直接发可读文案）；
  * - data.selectionMode：single 为单选，multiple 为多选（兼容老字段 selection）；
  * - data.input：有这个对象就额外给一个输入框，占位取它自己的 placeholder
  *   （也兼容 input 直接是占位文案字符串）；没有 input 就不展示任何输入入口。
@@ -100,14 +119,154 @@ function parseTopLevelAsk(value: Record<string, unknown>) {
     slot_name: String(detail.slot_name || "ask").trim(),
     selection: mode === "multiple" || mode === "multi" ? "multiple" : "single",
     title: String(detail.title || detail.question || "").trim(),
-    // label 只做展示，提交侧按 value 取值；与路由槽位（voice_style 等）同一口径
-    submit_value: true,
     // 标记来自顶层 ask：没有 input 时不给老协议的「其他输入」胶囊
     ask_event: true,
     // data.input 存在即展示输入框，不再限定多选
     has_input: input != null || typeof inputRaw === "string",
     placeholder: String(input?.placeholder ?? (typeof inputRaw === "string" ? inputRaw : "") ?? "").trim(),
   });
+}
+
+/** 选项归一化：label / value 必填，其余字段（id / disabled / 业务扩展）原样保留供回传。 */
+function parseInteractionOption(value: unknown): InteractionOption | null {
+  const record = asRecord(value);
+  if (!record) return null;
+  const label = String(record.label ?? "").trim();
+  const optionValue = String(record.value ?? "").trim();
+  if (!label || !optionValue) return null;
+  return { ...record, label, value: optionValue };
+}
+
+function parseInteractionInput(value: unknown): InteractionInput | null {
+  const record = asRecord(value);
+  if (!record) return null;
+  return {
+    ...record,
+    placeholder: String(record.placeholder ?? "").trim(),
+    required: Boolean(record.required),
+  };
+}
+
+/**
+ * 多问组件（type=multi_question）：data.id + data.steps[]。
+ * 每个问题 id 必填；options 与 input 至少一项，选项按 label/value 归一化并保留 disabled 等原字段。
+ * 未知字段原样保留（接口文档：不因未知字段丢弃整个组件）。
+ */
+function parseMultiQuestionPayload(value: Record<string, unknown> | null): MultiQuestionPayload | null {
+  if (!value) return null;
+  const componentId = String(value.id ?? "").trim();
+  if (!componentId) return null;
+  const rows = Array.isArray(value.steps) ? value.steps : [];
+  const steps: MultiQuestionStep[] = [];
+  rows.forEach((raw) => {
+    const step = asRecord(raw);
+    if (!step) return;
+    const id = String(step.id ?? "").trim();
+    if (!id) return;
+    const options = Array.isArray(step.options)
+      ? step.options
+          .map(parseInteractionOption)
+          .filter((option): option is InteractionOption => Boolean(option))
+      : [];
+    const input = parseInteractionInput(step.input);
+    // options 与 input 至少提供一项；都不满足的问题无法作答，跳过
+    if (!options.length && !input) return;
+    steps.push({
+      ...step,
+      id,
+      title: String(step.title ?? "").trim(),
+      confirmation_question: String(step.confirmation_question ?? "").trim(),
+      options,
+      selectionMode: step.selectionMode === "multiple" ? "multiple" : "single",
+      allowEmpty: Boolean(step.allowEmpty),
+      ...(input ? { input } : {}),
+    });
+  });
+  if (!steps.length) return null;
+  return { ...value, id: componentId, steps };
+}
+
+/**
+ * 任务附件卡（scene=task / type=attachment）：data.id / title / description / attachments[]。
+ * attachments 每项按「任务 ID + 任务名 + 上传类型（image / photo）」归一化，
+ * 前端按这份要求生成卡片并跳上传附件页；缺任务清单时不生成死卡片。
+ */
+function parseTaskAttachmentPayload(value: Record<string, unknown> | null): TaskAttachmentPayload | null {
+  if (!value) return null;
+  const rows = Array.isArray(value.attachments) ? value.attachments : [];
+  const attachments: TaskAttachmentRequirement[] = [];
+  rows.forEach((raw) => {
+    const item = asRecord(raw);
+    if (!item) return;
+    const taskId = String(item["task-id"] ?? item.task_id ?? item.taskId ?? "").trim();
+    const taskName = String(item["task-name"] ?? item.task_name ?? item.taskName ?? "").trim();
+    if (!taskId && !taskName) return;
+    attachments.push({
+      ...item,
+      "task-id": taskId,
+      "task-name": taskName,
+      type: String(item.type || "").trim().toLowerCase() === "photo" ? "photo" : "image",
+    });
+  });
+  if (!attachments.length) return null;
+  return {
+    ...value,
+    id: String(value.id ?? "").trim(),
+    title: String(value.title ?? "").trim(),
+    description: String(value.description ?? "").trim() || undefined,
+    attachments,
+  };
+}
+
+/**
+ * 任务附件查询（scene=task / type=attachment_query）：
+ * data 下发 { task-id, task-name, files: [{ type, url, objectKey }] }，
+ * 只有该组件到达时才渲染已上传附件轮播（上传页确认后不再本地回显）。
+ */
+function parseTaskAttachmentQueryPayload(value: Record<string, unknown> | null): TaskAttachmentQueryPayload | null {
+  if (!value) return null;
+  const rows = Array.isArray(value.files) ? value.files : [];
+  const files: TaskAttachmentQueryFile[] = [];
+  rows.forEach((raw) => {
+    const item = asRecord(raw);
+    if (!item) return;
+    const url = String(item.url ?? item.fileUrl ?? item.presignedUrl ?? "").trim();
+    if (!url) return;
+    const type = String(item.type || "").trim().toLowerCase() === "video" ? "video" : "image";
+    files.push({
+      ...item,
+      type,
+      url,
+      objectKey: String(item.objectKey ?? item.object_key ?? "").trim() || undefined,
+    });
+  });
+  const taskId = String(value["task-id"] ?? value.task_id ?? value.taskId ?? "").trim();
+  const taskName = String(value["task-name"] ?? value.task_name ?? value.taskName ?? "").trim();
+  if (!files.length && !taskId && !taskName) return null;
+  return {
+    ...value,
+    "task-id": taskId,
+    "task-name": taskName,
+    files,
+  };
+}
+
+/** 识别有独立正文位置的分组媒体和新协议媒体信封。 */
+function parseMediaComponent(frame: Record<string, unknown>, history = false): { type: "image" | "video"; payload: Record<string, unknown> } | null {
+  const event = String(frame.event || "");
+  const inner = asRecord(parseHistoryDetail(frame.data));
+  const component = event === "sanvist/component" && !frame.type && inner?.type ? inner : frame;
+  const type = String(component.type || component.event || "").trim().toLowerCase();
+  if (type !== "image" && type !== "video") return null;
+  const data = asRecord(parseHistoryDetail(component.data)) || component;
+  const items = Array.isArray(data.items) ? data.items : [data];
+  const hasGroupedItems = items.some(raw => {
+    const item = asRecord(raw);
+    return Array.isArray(item?.url) || Array.isArray(item?.objectKey);
+  });
+  if (!history && !hasGroupedItems && event && event !== "sanvist/component") return null;
+  const payload = type === "image" ? normalizeImageData(data, history) : normalizeVideoData(data);
+  return payload ? { type, payload } : null;
 }
 
 function getReferences(payload: Record<string, unknown>) {
@@ -197,7 +356,8 @@ export function splitMarkdownTables(source: string): DifyHistoryBlockData[] {
 
 export interface DifyHistoryBlockData {
   type: "answer" | "table" | "chart" | "image" | "video" | "source" | "suggestion" | "ask-slot"
-    | "assistant-navigation" | "guide-step" | "guide-check" | "guide-suggestion" | "guide-lead" | "gantt" | "voice" | "report-card";
+    | "multi-question" | "assistant-navigation" | "guide-step" | "guide-check" | "guide-suggestion"
+    | "guide-lead" | "gantt" | "attachment" | "voice" | "report-card";
   payload: Record<string, unknown>;
 }
 
@@ -268,29 +428,39 @@ function normalizeGuideSuggestionData(data: Record<string, unknown>) {
   };
 }
 
-/**
- * 图片卡归一化：items 里必须有 url，其余逻辑与老 `<COMPONENT scene=guide type=image>` 标签一致。
- * 不再 slice(0, 2)：多张图由 GuideImageBlock 轮播卡片完整展示。
- * 顶层 event=image 与历史标签都走这里，保证 payload 形状一致。
- */
-function normalizeImageItems(value: unknown): Record<string, unknown>[] {
-  const list = Array.isArray(value) ? value : [];
-  return list
-    .map((item) => {
-      if (typeof item === "string" && item.trim()) return { url: item.trim() };
-      const record = asRecord(item);
-      if (!record) return null;
-      const url = pickFirstText(record, ["url", "src", "image_url", "imageUrl", "preview_url", "previewUrl", "source_url", "sourceUrl"]);
-      return url ? { ...record, url } : null;
-    })
-    .filter((item): item is Record<string, unknown> => Boolean(item));
+/** 分组媒体保留 URL 与对象键的原始位置对应关系。 */
+function normalizeGroupedMediaItem(item: Record<string, unknown>, keepKeyOnly: boolean) {
+  const urls = Array.isArray(item.url) ? item.url : [];
+  const keys = Array.isArray(item.objectKey) ? item.objectKey : [];
+  const count = keepKeyOnly ? Math.max(urls.length, keys.length) : urls.length;
+  const url: string[] = [];
+  const objectKey: string[] = [];
+  for (let index = 0; index < count; index++) {
+    const value = typeof urls[index] === "string" ? urls[index].trim() : "";
+    const key = typeof keys[index] === "string" ? keys[index] : "";
+    if (!value && !(keepKeyOnly && key.trim())) continue;
+    url.push(value);
+    objectKey.push(key);
+  }
+  return url.length ? { ...item, id: String(item.id ?? ""), name: String(item.name ?? ""), url, objectKey } : null;
 }
 
-function normalizeImageData(data: Record<string, unknown>) {
+function normalizeImageData(data: Record<string, unknown>, keepKeyOnly = false) {
   const rawItems = data.items ?? data.images ?? data.data;
-  const items = normalizeImageItems(rawItems);
-  const resolved = items.length ? items : normalizeImageItems(Array.isArray(rawItems) ? [] : [data]);
-  return resolved.length ? { items: resolved } : null;
+  const items: Record<string, unknown>[] = [];
+  for (const item of Array.isArray(rawItems) ? rawItems : [data]) {
+    const record = typeof item === "string" ? { url: item } : asRecord(item);
+    if (!record) continue;
+    if (Array.isArray(record.url) || Array.isArray(record.objectKey)) {
+      const group = normalizeGroupedMediaItem(record, keepKeyOnly);
+      if (group) items.push(group);
+      continue;
+    }
+    const url = pickFirstText(record, ["url", "src", "image_url", "imageUrl", "preview_url", "previewUrl", "source_url", "sourceUrl"]);
+    const hasKey = typeof record.objectKey === "string" && record.objectKey.trim();
+    if (url || (keepKeyOnly && hasKey)) items.push({ ...record, url });
+  }
+  return items.length ? { items } : null;
 }
 
 /** 按候选字段名取第一个非空字符串；视频等卡片的后端字段在不同场景下有别名 */
@@ -312,8 +482,7 @@ function normalizeVideoData(data: Record<string, unknown>) {
   const items = (Array.isArray(data.items) ? data.items : [])
     .map(asRecord)
     .filter((item): item is Record<string, unknown> => Boolean(item));
-  // 新版顶层 event=video 与 image 同样按 items[] 下发，取首条可播放视频并摊平到 payload 顶层
-  const first = items.find(item => pickFirstText(item, [
+  const urlKeys = [
     "url",
     "video_url",
     "videoUrl",
@@ -324,20 +493,25 @@ function normalizeVideoData(data: Record<string, unknown>) {
     "src",
     "link",
     "video",
-  ])) || {};
+  ];
+  const input = items.length ? items : [data];
+  if (input.some(item => Array.isArray(item.url))) {
+    const grouped: Record<string, unknown>[] = [];
+    for (const item of input) {
+      if (Array.isArray(item.url)) {
+        const group = normalizeGroupedMediaItem(item, false);
+        if (group) grouped.push(group);
+        continue;
+      }
+      const url = pickFirstText(item, urlKeys);
+      if (url) grouped.push({ ...item, url });
+    }
+    return grouped.length ? { items: grouped } : null;
+  }
+  // 兼容老版单视频播放器使用的顶层字段。
+  const first = items.find(item => pickFirstText(item, urlKeys)) || {};
   const source = { ...data, ...first };
-  const url = pickFirstText(source, [
-    "url",
-    "video_url",
-    "videoUrl",
-    "file_url",
-    "fileUrl",
-    "play_url",
-    "playUrl",
-    "src",
-    "link",
-    "video",
-  ]);
+  const url = pickFirstText(source, urlKeys);
   if (!url) return null;
   const poster = pickFirstText(source, [
     "poster",
@@ -657,6 +831,18 @@ function parseAskBlock(value: Record<string, unknown> | null): DifyHistoryBlockD
     });
     return slot ? { type: "ask-slot", payload: slot } : null;
   }
+  /**
+   * 多问组件（scene=task / type=multi_question）：data.steps 每项一道题，
+   * 选项 / 内联输入按接口文档回传 interaction，渲染到回答内容底部。
+   * 兼容带连字符的旧类型名 multi-question（client-api 会丢弃，但历史 / Dify 旧数据可能出现）。
+   */
+  if (type === "multi_question" || type === "multi-question") {
+    const multiQuestion = parseMultiQuestionPayload({
+      ...data,
+      scene: String(value?.scene || "").trim().toLowerCase(),
+    });
+    return multiQuestion ? { type: "multi-question", payload: multiQuestion } : null;
+  }
   if (type === "slot") {
     const slot = parseAskSlotPayload({
       ...data,
@@ -716,6 +902,25 @@ function parseAskBlock(value: Record<string, unknown> | null): DifyHistoryBlockD
    * 气泡里渲染入口卡，点击后把整包交给横屏调度视图页渲染。
    */
   if (type === "gantt") return { type: "gantt", payload: data };
+  /**
+   * 作业协同的任务附件卡（scene=task / type=attachment）：data.attachments 下发各任务上传要求，
+   * 气泡末尾渲染附件卡，点击去上传附件页。
+   */
+  if (type === "attachment") {
+    const attachment = parseTaskAttachmentPayload(data);
+    return attachment ? { type: "attachment", payload: attachment } : null;
+  }
+  /**
+   * 任务附件查询（scene=task / type=attachment_query）：接口返回任务已上传的文件，
+   * 气泡里按任务名 + 图片轮播渲染。
+   */
+  if (type === "attachment_query" || type === "attachment-query") {
+    const query = parseTaskAttachmentQueryPayload(data);
+    const files = query?.files.filter(file => file.type === "image") || [];
+    return query && files.length ? { type: "image", payload: {
+      items: [{ id: query["task-id"], name: query["task-name"], url: files.map(file => file.url), objectKey: files.map(file => file.objectKey || "") }],
+    } } : null;
+  }
   return null;
 }
 
@@ -753,10 +958,13 @@ function parseAskStreamEvent(value: Record<string, unknown> | null) {
    * 历史消息解析（extractDifyHistoryBlocks）仍走 parseAskBlock 的 echarts 分支，老会话图表照常显示。
    */
   if (block?.type === "ask-slot") return { event: "ask_slot" as const, data: { ...block.payload, auto_open: true } };
+  if (block?.type === "multi-question") return { event: "multi_question" as const, data: block.payload };
   if (block?.type === "assistant-navigation") {
     return { event: "assistant_navigation" as const, data: { ...block.payload, auto_open: true } };
   }
   if (block?.type === "gantt") return { event: "gantt" as const, data: block.payload };
+  if (block?.type === "attachment") return { event: "attachment" as const, data: block.payload };
+  if (block?.type === "image") return { event: "image" as const, data: block.payload };
   return null;
 }
 
@@ -785,9 +993,93 @@ function unwrapComponent(value: Record<string, unknown>) {
   return null;
 }
 
+/**
+ * 新版链路（dsh client-api）组件 SSE 事件类型白名单，与网关文档「组件类型和字段」一致。
+ *
+ * 平台禁止组件类型使用 Dify 事件名（message / message_end / error / ping 等），
+ * 因此事件名维度与旧链路完全不相交，可据此逐帧区分新旧格式；两种格式允许同一轮混用，
+ * 解析时两条路径并存，不能识别到新帧就关掉旧 `<COMPONENT>` 解析。
+ */
+const COMPONENT_EVENT_TYPES = new Set([
+  // scene: ask / task
+  "table",
+  "echarts",
+  "slot",
+  "ask",
+  "multi_question",
+  "step",
+  "gantt",
+  "attachment",
+  "attachment_query",
+  "navigation",
+  "language_switch",
+  "color_switch",
+  "voice",
+  // scene: guide
+  "image",
+  "video",
+  "source",
+  "check",
+  "suggestion",
+  "lead",
+]);
+
+/** 只在 guide 场景出现的组件类型：scene 缺省时按 guide 兜底，避免被当成 ask 丢弃。 */
+const GUIDE_ONLY_COMPONENT_TYPES = new Set(["image", "video", "source", "check", "suggestion", "lead"]);
+
+function normalizeComponentScene(type: string, scene: unknown) {
+  const value = String(scene || "").trim();
+  if (value) return value;
+  return GUIDE_ONLY_COMPONENT_TYPES.has(type) ? "guide" : "";
+}
+
+/**
+ * 历史消息里新版组件事件的正文文本。
+ * 文档只约定 events 里「message 是正文」，字段位置兼容 Dify 的 answer 与网关可能使用的 data.answer / data.content。
+ */
+/** 历史 blocks 的统一后处理：TIPS 剔除、听汇报标签还原、正文内嵌表格拆分、入口卡追加。 */
+function finalizeHistoryBlocks(blocks: DifyHistoryBlockData[]): DifyHistoryBlockData[] {
+  const result: DifyHistoryBlockData[] = [];
+  let report: ReturnType<typeof parseWorkReportTag> | undefined;
+  /** 历史里的 `<REPORT_STYLE style="…">`：同样还原成听汇报入口卡（卡上带风格码） */
+  let reportStyle = "";
+  for (const block of blocks) {
+    if (block.type === "answer") {
+      // 历史只存原始 answer，没有实时流程追加的入口卡；复用标签解析还原正文和卡片。
+      // 历史已是整轮最终结果，未闭合标签也按实时流结束时的规则处理。
+      const content = String(block.payload.content || "").replace(TIPS_TAG_PATTERN, "");
+      const parsed = parseWorkReportTag(content);
+      if (parsed.matched) report = parsed;
+      const body = parsed.matched ? parsed.text : content;
+      const styleParsed = parseReportStyleTag(body);
+      if (styleParsed.matched && styleParsed.style) reportStyle = styleParsed.style;
+      const text = styleParsed.matched ? styleParsed.text : body;
+      if (text.trim()) result.push(...splitMarkdownTables(text));
+    } else {
+      result.push(block);
+    }
+  }
+  // 有 <WORK_REPORT> 就按它建卡（带日期）；只有 <REPORT_STYLE> 时同样补卡，风格码随卡带给播报页
+  if (report) {
+    result.push({
+      type: "report-card",
+      payload: { date: report.date, language: report.language, ...(reportStyle ? { style: reportStyle } : {}) },
+    });
+  }
+  else if (reportStyle) {
+    result.push({ type: "report-card", payload: { date: "", language: "", style: reportStyle } });
+  }
+  return result;
+}
+
 /** 将完整历史 answer 中的 SANVIST/ASK/GUIDE/COMPONENT 协议按原顺序还原为 UI blocks。 */
-export function extractDifyHistoryBlocks(value: unknown): DifyHistoryBlockData[] {
+export function extractDifyHistoryBlocks(value: unknown, events?: unknown): DifyHistoryBlockData[] {
   const source = String(value || "");
+  if (events != null) {
+    const eventResult = finalizeHistoryBlocks(extractDifyHistoryEventBlocks(events));
+    if (eventResult.length) return eventResult;
+    // events 里没有可展示内容时继续按正文解析兜底（兼容 answer 仍带旧协议的混合数据）
+  }
   const pattern = /<(SANVIST|ASK|GUIDE|COMPONENT|TIPS)>([\s\S]*?)<\/\1>/gi;
   const blocks: DifyHistoryBlockData[] = [];
   let cursor = 0;
@@ -818,17 +1110,23 @@ export function extractDifyHistoryBlocks(value: unknown): DifyHistoryBlockData[]
       if (!payload) continue;
       let eventPayload = payload;
       if (tag === "COMPONENT") {
+        const media = parseMediaComponent(payload, true);
+        if (media && !payload.scene) {
+          blocks.push(media);
+          continue;
+        }
         // 新版包装层：先按 scene 解包；voice 等播报专用场景不落正文。
         const component = unwrapComponent(payload);
         if (!component) continue;
         if (component.kind === "guide") {
-          const guideBlock = parseGuideBlock(component.payload);
+          const guideBlock = media || parseGuideBlock(component.payload);
           if (guideBlock) {
             // 合并相邻图片块（历史）：相邻 image COMPONENT 之间无正文时合并成一个连续轮播，
             // 避免「7.关重结构件」下相邻的图4-80/81 与 图4-82/83 渲染成两个独立轮播。
-            if (guideBlock.type === "image") {
+            if (guideBlock.type === "image" && Array.isArray(guideBlock.payload.items)
+              && !guideBlock.payload.items.some(item => Array.isArray(asRecord(item)?.url))) {
               const prev = blocks[blocks.length - 1];
-              if (prev?.type === "image" && Array.isArray(prev.payload?.items)) {
+              if (prev?.type === "image" && Array.isArray(prev.payload?.items) && !prev.payload.items.some(item => Array.isArray(asRecord(item)?.url))) {
                 prev.payload.items.push(...(guideBlock.payload.items as unknown[]));
                 continue;
               }
@@ -922,7 +1220,7 @@ function normalizeHistoryEventName(value: unknown) {
 
 /**
  * 历史回看时不重放的瞬时 / 动作类事件：
- * 正文由 answer 负责，过程提示、加急、音色 / 语言 / 外观切换、二维码跳转等只在实时生效，
+ * 过程提示、加急、音色 / 语言 / 外观切换、二维码跳转等只在实时生效，
  * 其余事件一律按实时 `createDifyEventNormalizer` + `applyEventToBlocks` 同一套口径还原，
  * 不再用白名单枚举 —— 避免新增 event 或后端换名时历史卡片被静默吞掉。
  */
@@ -1233,6 +1531,11 @@ function normalizeHistoryEvents(
     const { eventName, payload } = unwrapHistoryEvent(record, fallbackRefs);
     if (!eventName) continue;
     if (accept && !accept(eventName)) continue;
+    const media = parseMediaComponent(payload, true);
+    if (media) {
+      normalizedEvents.push({ event: media.type, ...getReferences(payload), data: media.payload });
+      continue;
+    }
     const direct = normalizedHistoryEvents(eventName, payload, fallbackRefs);
     if (direct.length) {
       normalizedEvents.push(...direct);
@@ -1258,7 +1561,7 @@ function normalizeHistoryEvents(
  * 新版 `/proxy/v1/messages` 不再把卡片塞进 `answer` 的 `<COMPONENT>` 标签，
  * 而是把本轮顶层事件存进 `events` 数组。这里复用 `createDifyEventNormalizer` +
  * `applyEventToBlocks` 的同一套归一化与折叠规则，保证历史与实时口径一致；
- * 正文仍由 answer 负责，瞬时状态事件不重放。
+ * 正文与卡片按事件顺序折叠，瞬时状态事件不重放。
  */
 export function extractDifyHistoryEventBlocks(
   events: unknown,
@@ -1347,7 +1650,7 @@ export function toDifyChatMessagesRequest(params: SendChatMessageParams): DifyCh
   return {
     user: String(params.user || ""),
     inputs: params.inputs || {},
-    query: params.query,
+    query: String(params.query || ""),
     response_mode: params.responseMode ?? "streaming",
     conversation_id: params.conversationId ?? "",
     files: (params.files || []).map(file => file.transferMethod === "local_file"
@@ -1361,6 +1664,7 @@ export function toDifyChatMessagesRequest(params: SendChatMessageParams): DifyCh
           transfer_method: file.transferMethod,
           url: file.url,
         }),
+    interaction: params.interaction ?? null,
   };
 }
 
@@ -1376,6 +1680,7 @@ export function createDifyEventNormalizer() {
   let receivedSanvistEvent = false;
   /** 正文是否已经从流里拿到过（workflow_finished 的 outputs.answer 通常与流式正文重复） */
   let receivedAnswer = false;
+  let receivedPositionedMedia = false;
   let receivedTips = false;
   const receivedVoiceTexts = new Set<string>();
   /**
@@ -1636,6 +1941,13 @@ export function createDifyEventNormalizer() {
     if (!data) return null;
 
     const event = String(data.event || "");
+    // 新版媒体帧无 scene、data.id 或 message_id：直接按 SSE 到达位置落块。
+    const media = parseMediaComponent(data);
+    if (media) {
+      receivedPositionedMedia = true;
+      return { event: media.type, ...getReferences(data), data: media.payload };
+    }
+    if (event === "sanvist/component") return null;
     if (event === "workflow_started") isWorkflowStream = true;
     if (event === "ping" || event === "message_file" || event === "tts_message" || event === "tts_message_end"
       || event.startsWith("iteration_")
@@ -1789,6 +2101,21 @@ export function createDifyEventNormalizer() {
      * chatStreamParser 分别落 guide-step / guide-check 块，展示 / 交互逻辑不变。
      */
     if (event === "step") {
+      const scene = String(data.scene || "").trim().toLowerCase();
+      // 作业协同的多步骤表单（scene=task）与指导步骤卡（scene=guide，或旧数据缺省 scene）同 event 名，
+      // 按 scene 分流，避免把作业协同的填空题/选择题当成指导步骤卡展开。
+      if (scene === "task" || scene === "ask" || scene === "test") {
+        const detail = asRecord(data.data) || data;
+        const askEvent = parseAskStreamEvent({ scene, type: "step", data: detail });
+        if (!askEvent) return null;
+        return {
+          event: askEvent.event,
+          conversationId,
+          messageId,
+          taskId,
+          data: askEvent.data,
+        };
+      }
       const detail = asRecord(data.data) || data;
       const payload = normalizeGuideStepData(detail);
       if (!payload) return null;
@@ -1929,6 +2256,42 @@ export function createDifyEventNormalizer() {
       return null;
     }
 
+    /**
+     * 其余新版组件帧（table / multi_question / gantt / attachment / attachment_query / navigation /
+     * check / image 等）：还原成旧 `<COMPONENT>` 的 `{ scene, type, data }` 结构后走同一套解析。
+     * 上面的专用分支已优先处理 state 指令与 guide/ask 等高频组件，这里只兜底剩余类型。
+     */
+    if (COMPONENT_EVENT_TYPES.has(event.toLowerCase())) {
+      const componentType = event.toLowerCase();
+      const component = unwrapComponent({
+        scene: normalizeComponentScene(componentType, data.scene),
+        type: componentType,
+        data: data.data,
+      });
+      if (!component) return null;
+      const refs = { conversationId, messageId, taskId };
+      if (component.kind === "guide") {
+        const block = parseGuideBlock(component.payload);
+        if (!block) return null;
+        return expandStepBlocks(block).map((item): ChatStreamEvent => {
+          if (item.type === "guide-step") {
+            return { event: "guide_step", ...refs, data: { ...item.payload, auto_open: true } };
+          }
+          if (item.type === "guide-check") return { event: "guide_check", ...refs, data: item.payload };
+          if (item.type === "guide-suggestion") {
+            return { event: "guide_suggestion", ...refs, data: { ...item.payload, auto_open: true } };
+          }
+          if (item.type === "guide-lead") return { event: "guide_lead", ...refs, data: item.payload };
+          return { event: item.type, ...refs, data: item.payload };
+        });
+      }
+      if (component.kind === "ask") {
+        const askEvent = parseAskStreamEvent(component.payload);
+        return askEvent ? { event: askEvent.event, ...refs, data: askEvent.data } : null;
+      }
+      return null;
+    }
+
     // 将 Dify 工作流节点事件折叠为回答卡片标题状态；不渲染节点详情，避免干扰最终回答。
     if (event === "workflow_started") {
       return {
@@ -1998,7 +2361,7 @@ export function createDifyEventNormalizer() {
         // 其他纯正文（如二维码占位 / 无备注正文）保持原样
         // 仅进 metadata.outputs_answer，避免被按 message 事件渲染成 answer 气泡，
         // 改动首页 / 听汇报等其他页面的既有行为。
-        const parseOutputsAnswer = Boolean(outputsAnswer) && (
+        const parseOutputsAnswer = !receivedPositionedMedia && Boolean(outputsAnswer) && (
           protocolOpenPattern.test(outputsAnswer) || (receivedTips && !receivedAnswer)
         );
         /**

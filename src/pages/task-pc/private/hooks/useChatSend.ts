@@ -1,4 +1,4 @@
-import type { AskSlotSubmitPayload, ChatFile, Identifier } from "@/api/chat/types";
+import type { AskSlotSubmitPayload, ChatFile, ChatInteraction, Identifier } from "@/api/chat/types";
 import type { ChatMessageAttachment, UiChatMessage } from "@/stores/chat-types";
 import type {
   ReportAdjustmentAction,
@@ -20,9 +20,6 @@ import { urgentAllReportInsightEvents } from "@/utils/report-insight-urgent";
 import { navigateToScene } from "@/utils/scene-navigation";
 
 const logger = createLogger("chat");
-
-/** TEST 是任务协同当前下发的场景标识（TASK 是早期标识，历史会话仍按任务协同归类，见 utils/session-scene） */
-type ChatScene = "ASK" | "GUIDE" | "TASK" | "TEST" | "TEST_TASK" | "PODCAST";
 
 function isAbortError(error: unknown) {
   if (!error) return false;
@@ -299,11 +296,6 @@ function resolveEmergencyTurn(
 }
 
 export function useChatSend(scope?: string, handlers?: {
-  /**
-   * 页面明确指定的 Dify 场景；未指定时默认为 ASK。
-   * 传函数时每次发送现取：听播页会按「普通播报问答 / 异常列表语音操作」切换场景。
-   */
-  scene?: ChatScene | (() => ChatScene);
   /** 页面指定的 Dify user，未指定时使用当前登录用户。 */
   user?: string;
   onReportQa?: (answer: string) => void;
@@ -385,12 +377,6 @@ export function useChatSend(scope?: string, handlers?: {
   function shouldHideNoviceVoice() {
     if (handlers?.hideNoviceVoice === false) return false;
     return userStore.operatorRole?.roleKey === "novice_operator";
-  }
-
-  /** 每次发送时现取场景：页面可以按当前所处视图决定走哪套后端分支。 */
-  function resolveScene(): ChatScene {
-    const value = handlers?.scene;
-    return (typeof value === "function" ? value() : value) ?? "ASK";
   }
 
   /**
@@ -561,20 +547,24 @@ export function useChatSend(scope?: string, handlers?: {
     }
   }
 
-  function createChatRequest(content: string, files: ChatFile[], extraInputs: Record<string, unknown> = {}) {
-    const scene = resolveScene();
+  function createChatRequest(
+    content: string,
+    files: ChatFile[],
+    extraInputs: Record<string, unknown> = {},
+    interaction: ChatInteraction | ChatInteraction[] | null = null,
+  ) {
     return {
       query: content,
       // Dify 要求 user 非空；游客态（未选角色 / 已清空）统一用占位标识，
       // 口径与 /files/upload、反馈接口一致。
       user: String(handlers?.user || userStore.userId || "guest"),
       conversationId: chatStore.aiSessionId,
-      // 车载任务协同固定只传这两个 inputs，设备身份通过 user 和请求头传递。
+      // 车载任务协同固定只传 deviceModel，设备身份通过 user 和请求头传递。
       inputs: {
         deviceModel: String(handlers?.getExtraInputs?.().deviceModel || ""),
-        scene,
       },
       files,
+      interaction,
     };
   }
 
@@ -608,8 +598,10 @@ export function useChatSend(scope?: string, handlers?: {
     requestSeq: number;
     extraInputs?: Record<string, unknown>;
     preserveProcessStatus?: boolean;
+    /** 多问卡片提交时生成的 interaction 数组（普通消息为 null） */
+    interaction?: ChatInteraction | ChatInteraction[] | null;
   }) {
-    const { aiMsgId, userMsgId, content, files, hadSessionId, requestSeq, extraInputs, preserveProcessStatus } = options;
+    const { aiMsgId, userMsgId, content, files, hadSessionId, requestSeq, extraInputs, preserveProcessStatus, interaction } = options;
     let receivedContent = false;
     /** 当前请求里已通知过 onAiAnswerDelta 的答案文本长度，用于计算增量。 */
     let lastSeenAnswerLength = 0;
@@ -813,7 +805,7 @@ export function useChatSend(scope?: string, handlers?: {
 
     try {
       await consumeChatStream({
-        source: stream(createChatRequest(content, files, extraInputs), { idleTimeoutMs: 60_000 }),
+        source: stream(createChatRequest(content, files, extraInputs, interaction ?? null), { idleTimeoutMs: 60_000 }),
         isStale: () => requestSeq !== chatStore.activeRequestSeq,
         // voice_style 一到达就落库并放行按住的播报稿，确认 TTS 才用新音色。
         onVoiceStyle: (style) => {
@@ -1099,12 +1091,15 @@ export function useChatSend(scope?: string, handlers?: {
     markPreviousStopped?: boolean;
     /** 本次请求的额外 Dify inputs。 */
     extraInputs?: Record<string, unknown>;
+    /** 多问卡片提交时生成的 interaction 数组 */
+    interaction?: ChatInteraction | ChatInteraction[] | null;
   }) {
+    const interaction = payload?.interaction ?? null;
     const text = String(payload?.text ?? chatStore.inputText).trim();
     const files = payload?.files ?? [];
     const attachments = payload?.attachments ?? [];
-    if (!text && !files.length) return;
-    // 网关要求 query 非空，只发附件时补一句中性提问
+    if (!text && !files.length && !interaction) return;
+    // 网关要求 query 非空，只发附件时补一句中性提问；多问卡片提交的 text 即由选项/输入生成的 query
     const query = text || t("attachment-only-query");
     // 提问展示隐藏推送标记，网络请求仍使用完整 query。
     const displayQuery = query.replace(/(?:\s*\[push(?::[^\]\r\n]+)?\])+\s*$/i, "");
@@ -1161,6 +1156,7 @@ export function useChatSend(scope?: string, handlers?: {
     const options = {
       aiMsgId, userMsgId, content: query, files, hadSessionId, requestSeq,
       extraInputs: payload?.extraInputs,
+      interaction,
     };
     // 听播问答与首页问答共用同一条流式接口，场景差异只体现在 inputs 与答案出口上。
     await sendAiFlow(options);

@@ -1,4 +1,4 @@
-import type { AskSlotSubmitPayload, ChatFile, Identifier } from "@/api/chat/types";
+import type { AskSlotSubmitPayload, ChatFile, ChatInteraction, Identifier } from "@/api/chat/types";
 import type { ChatMessageAttachment, UiChatMessage } from "@/stores/chat-types";
 import type {
   ReportAdjustmentAction,
@@ -22,9 +22,6 @@ import { urgentAllReportInsightEvents } from "@/utils/report-insight-urgent";
 import { navigateToScene } from "@/utils/scene-navigation";
 
 const logger = createLogger("chat");
-
-/** TEST 是任务协同当前下发的场景标识（TASK 是早期标识，历史会话仍按任务协同归类，见 utils/session-scene） */
-type ChatScene = "ASK" | "GUIDE" | "TASK" | "TEST" | "TEST_TASK" | "PODCAST";
 
 function isAbortError(error: unknown) {
   if (!error) return false;
@@ -304,11 +301,6 @@ function resolveEmergencyTurn(
 }
 
 export function useChatSend(scope?: string, handlers?: {
-  /**
-   * 页面明确指定的 Dify 场景；未指定时默认为 ASK。
-   * 传函数时每次发送现取：听播页会按「普通播报问答 / 异常列表语音操作」切换场景。
-   */
-  scene?: ChatScene | (() => ChatScene);
   onReportQa?: (answer: string) => void;
   onReportAdjustment?: (action: ReportAdjustmentAction) => void;
   onReportNavigation?: (action: ReportNavigationAction) => void;
@@ -337,6 +329,8 @@ export function useChatSend(scope?: string, handlers?: {
   onProcessSubtitle?: (subtitle: string | null) => void;
   /** 页面注入的额外 Dify inputs（如作业指导页的机型选择），每次发送时现取 */
   getExtraInputs?: () => Record<string, unknown>;
+  /** 实际发送前补充当前页面的卡片交互。 */
+  prepareInteraction?: (interaction: ChatInteraction | ChatInteraction[] | null) => ChatInteraction | ChatInteraction[] | null;
   /** 听播问答的异常列表输入。 */
   getPodcastExceptions?: () => unknown[] | null;
   /**
@@ -388,12 +382,6 @@ export function useChatSend(scope?: string, handlers?: {
   function shouldHideNoviceVoice() {
     if (handlers?.hideNoviceVoice === false) return false;
     return userStore.operatorRole?.roleKey === "novice_operator";
-  }
-
-  /** 每次发送时现取场景：页面可以按当前所处视图决定走哪套后端分支。 */
-  function resolveScene(): ChatScene {
-    const value = handlers?.scene;
-    return (typeof value === "function" ? value() : value) ?? "ASK";
   }
 
   /**
@@ -564,31 +552,28 @@ export function useChatSend(scope?: string, handlers?: {
     }
   }
 
-  function createChatRequest(content: string, files: ChatFile[], extraInputs: Record<string, unknown> = {}) {
-    const scene = resolveScene();
+  function createChatRequest(
+    content: string,
+    files: ChatFile[],
+    extraInputs: Record<string, unknown> = {},
+    interaction: ChatInteraction | ChatInteraction[] | null = null,
+  ) {
+    const exceptions = handlers?.getPodcastExceptions?.();
     return {
       query: content,
       // Dify 要求 user 非空；游客态（未选角色 / 已清空）统一用占位标识，
       // 口径与 /files/upload、反馈接口一致。
       user: String(userStore.userId || "guest"),
       conversationId: chatStore.aiSessionId,
-      // 听播问答与首页问答的 inputs 口径保持一致：只带场景，会话上下文交给顶层
-      // conversation_id / 会话 user 承载，不再重复下发。
-      // 听播独有的 exceptions（从异常列表发起时携带）保留，其他场景原样透传扩展入参。
-      inputs: scene === "PODCAST"
-        ? {
-            scene: "PODCAST",
-            ...(() => {
-              const exceptions = handlers?.getPodcastExceptions?.();
-              return exceptions ? { exceptions: JSON.stringify(exceptions) } : {};
-            })(),
-          }
-        : {
-            scene,
-            ...(handlers?.getExtraInputs?.() ?? {}),
-            ...extraInputs,
-          },
+      // inputs 只带扩展入参（作业指导的机型 / 身份、任务协同的沙箱 code 等）；
+      // 听播页从异常列表发起时额外带 exceptions，其它场景不透传。
+      inputs: {
+        ...(handlers?.getExtraInputs?.() ?? {}),
+        ...extraInputs,
+        ...(exceptions ? { exceptions: JSON.stringify(exceptions) } : {}),
+      },
       files,
+      interaction,
     };
   }
 
@@ -622,8 +607,10 @@ export function useChatSend(scope?: string, handlers?: {
     requestSeq: number;
     extraInputs?: Record<string, unknown>;
     preserveProcessStatus?: boolean;
+    /** 多问卡片提交时生成的 interaction 数组（普通消息为 null） */
+    interaction?: ChatInteraction | ChatInteraction[] | null;
   }) {
-    const { aiMsgId, userMsgId, content, files, hadSessionId, requestSeq, extraInputs, preserveProcessStatus } = options;
+    const { aiMsgId, userMsgId, content, files, hadSessionId, requestSeq, extraInputs, preserveProcessStatus, interaction } = options;
     let receivedContent = false;
     /** 当前请求里已通知过 onAiAnswerDelta 的答案文本长度，用于计算增量。 */
     let lastSeenAnswerLength = 0;
@@ -829,7 +816,7 @@ export function useChatSend(scope?: string, handlers?: {
 
     try {
       await consumeChatStream({
-        source: stream(createChatRequest(content, files, extraInputs), { idleTimeoutMs: 60_000 }),
+        source: stream(createChatRequest(content, files, extraInputs, interaction ?? null), { idleTimeoutMs: 60_000 }),
         isStale: () => requestSeq !== chatStore.activeRequestSeq,
         // voice_style 一到达就落库并放行按住的播报稿，确认 TTS 才用新音色。
         onVoiceStyle: (style) => {
@@ -1121,14 +1108,18 @@ export function useChatSend(scope?: string, handlers?: {
     files?: ChatFile[];
     attachments?: ChatMessageAttachment[];
     markPreviousStopped?: boolean;
+    /** 多问卡片提交时生成的 interaction 数组 */
+    interaction?: ChatInteraction | ChatInteraction[] | null;
   }) {
+    const inputInteraction = payload?.interaction ?? null;
     // 统一换行符并压掉多余空行：\r\n / \r 在 H5 的 <text> 里会被拆成两次换行，
     // 连续换行或纯空白行也会把用户气泡撑出空行（见 utils/chat-text）
     const text = normalizeUserTextBreaks(payload?.text ?? chatStore.inputText);
     const files = payload?.files ?? [];
     const attachments = payload?.attachments ?? [];
-    if (!text && !files.length) return;
-    // 网关要求 query 非空，只发附件时补一句中性提问
+    if (!text && !files.length && !inputInteraction) return;
+    const interaction = handlers?.prepareInteraction?.(inputInteraction) ?? inputInteraction;
+    // 网关要求 query 非空，只发附件时补一句中性提问；多问卡片提交的 text 即由选项/输入生成的 query
     const query = text || t("attachment-only-query");
 
     cancelActiveStream(payload?.markPreviousStopped);
@@ -1180,7 +1171,7 @@ export function useChatSend(scope?: string, handlers?: {
     chatStore.activeMessageId = aiMsgId;
     // 问题顶到上方（首页）或强制回底（其余页面），见 alignAfterUserMessage
     alignAfterUserMessage(userMsgId);
-    const options = { aiMsgId, userMsgId, content: query, files, hadSessionId, requestSeq };
+    const options = { aiMsgId, userMsgId, content: query, files, hadSessionId, requestSeq, interaction };
     // 听播问答与首页问答共用同一条流式接口，场景差异只体现在 inputs 与答案出口上。
     await sendAiFlow(options);
   }

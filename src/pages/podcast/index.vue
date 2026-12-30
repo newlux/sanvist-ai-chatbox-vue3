@@ -55,7 +55,7 @@ import VoiceRecorder from "@/utils/voiceRecorder.js";
 /**
  * 听汇报页（播报播放器 + 底部输入栏）。
  *
- * 独立会话域 "podcast"；发送时固定透传 inputs.scene=PODCAST。
+ * 独立会话域 "podcast"；从异常列表提问时在 inputs 里附带给后端的 exceptions。
  * 进页即按听汇报处理，不再依赖 query 参数。
  */
 defineOptions({ name: "AiPodcastPage" });
@@ -241,13 +241,6 @@ const reportAdjustmentActions = useReportAdjustmentActions({
   },
 });
 const { sendMessage, sendAskSlotSelection, beginAsrPlaceholder, discardAsrPlaceholder, stopGenerating, cancelActiveStream } = useChatSend(chatScope, {
-  /**
-   * 场景按当前所处的视图现取：
-   * - 从异常列表发起（汇报结束自动进入的洞察页 / 点「消异常」进入的列表）：必须走 PODCAST，
-   *   加急、取消加急、筛选列表这类语音动作由后端 PODCAST 分支下发协议体，否则只会得到一句普通回答；
-   * - 播报视图里的提问：沿用与首页问问一致的口径。
-   */
-  scene: () => (reportQaFromInsight.value ? "PODCAST" : "ASK"),
   getPodcastExceptions() {
     return hasShownInsight ? rawInsightItems.value : null;
   },

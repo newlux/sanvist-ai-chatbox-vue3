@@ -9,7 +9,7 @@ import { useI18n } from "vue-i18n";
 import type { VoiceMessageOrigin } from "@/utils/voice-message-motion";
 import { chatMessageAnchorDomId } from "@/stores/modules/chat";
 import { animateVoiceMessageArrival, readVoiceMessageOrigin } from "@/utils/voice-message-motion";
-import type { AskSlotOption, AskSlotPayload, AskSlotSubmitPayload, GanttViewPayload, GuideStepItem, GuideStepPayload, GuideStepSelectEvent, GuideSuggestionPayload, Identifier } from "@/api/chat/types";
+import type { AskSlotOption, AskSlotPayload, AskSlotSubmitPayload, ChatInteraction, GanttViewPayload, GuideStepItem, GuideStepPayload, GuideStepSelectEvent, GuideSuggestionPayload, Identifier, MultiQuestionSubmitPayload, TaskAttachmentFile, TaskAttachmentPayload, TaskAttachmentTaskGroup } from "@/api/chat/types";
 import type { ChatMessageAttachment, UiChatMessage } from "@/stores/chat-types";
 import { getTodayAwakeningPrompt } from "@/api/user-role";
 import arrowDownIcon from "@/assets/img/arrow-down.png";
@@ -37,14 +37,13 @@ import { useChatShare } from "@/hooks/useChatShare";
 import { useChatTts } from "@/hooks/useChatTts";
 import { useChatViewport } from "@/hooks/useChatViewport";
 import { useComposerAttachments, type AttachmentSource } from "@/hooks/useComposerAttachments";
-import { usePlainTts } from "@/hooks/usePlainTts";
 import { useRealtimeTts } from "@/hooks/useRealtimeTts";
 import { useRemoteKey } from "@/hooks/useRemoteKey";
 import { useSafeArea } from "@/hooks/useSafeArea";
 import { useVoiceQuery } from "@/hooks/useVoiceQuery";
 import { useWelcomeStage, WELCOME_LISTEN_HOLD_MS } from "@/hooks/useWelcomeStage";
+import { createMockMultiQuestionMessage } from "@/mock/multi-question";
 import { provideChatScope, useChatStore, useSessionStore, useSettingsStore, useSystemStore, useUserStore } from "@/stores";
-import { getInitIntroContent, getInitIntroSpeech } from "@/mock/init-intro";
 import { probeDemoModeData } from "@/utils/demo-data-probe";
 import { exitMiniProgram } from "@/utils/exit-mini-program";
 import { openGanttView } from "@/utils/gantt-navigation";
@@ -53,7 +52,7 @@ import { createLogger } from "@/utils/logger";
 import { onNativeEvent } from "@/utils/platform/mpaas";
 import { backFromScene } from "@/utils/scene-navigation";
 import { consumePendingScheduleAsk } from "@/utils/schedule-ask";
-import type { ChatScene } from "@/utils/session-scene";
+import { buildTaskAttachmentUploadInteraction, consumeTaskAttachmentResult, createTaskAttachmentRequestId, resolveTaskAttachmentFilesByTask, saveTaskAttachmentPending } from "@/utils/task-attachment-flow";
 import { consumePendingHistorySession, getSessionId, navigateToSessionScene, peekPendingHistorySession, readSessionIdFromOptions } from "@/utils/session-scene";
 import { markWelcomeDone } from "@/utils/welcome-done";
 
@@ -62,7 +61,7 @@ import { markWelcomeDone } from "@/utils/welcome-done";
  *
  * 与首页 / 听汇报的区别：
  * - 独立会话域 "task"，不与首页主会话互相污染；
- * - 复用首页 useChatSend 对话链路，发送时固定透传 inputs.scene=TEST；
+ * - 复用首页 useChatSend 对话链路，发送时透传任务协同的扩展入参；
  * - 每次进入起一轮干净会话（与作业指导一致），返回再进时重新开一轮；
  * - 首屏不再预拉入口卡 / 异常摘要卡，初始态只渲染 logo，等用户主动提问。
  */
@@ -195,18 +194,13 @@ const isTtsPlaying = computed(() =>
 );
 
 /**
- * 任务协同的「沙箱」临时配置：两个值都来自环境变量，只在 .env.development 里配了才生效。
- * - `VITE_TASK_SCENE=TEST_TASK`：场景改走后端沙箱分支；没配时回退到正常 TASK；
+ * 任务协同的「沙箱」临时配置：来自环境变量，只在 .env.development 里配了才生效。
  * - `VITE_TASK_SANDBOX_CODE=sb0010`：请求体 inputs.code 下发沙箱代码；没配时不下发。
- * 生产环境（.env.production）不配这两项，行为与原来完全一致。
+ * 生产环境（.env.production）不配这一项，行为与原来完全一致。
  */
-const TASK_SCENE: ChatScene = (String(import.meta.env.VITE_TASK_SCENE || "").trim() || "TASK") as ChatScene;
 const TASK_SANDBOX_CODE = String(import.meta.env.VITE_TASK_SANDBOX_CODE || "").trim();
 
 const { sendMessage, sendAskSlotSelection, beginAsrPlaceholder, discardAsrPlaceholder, stopGenerating, cancelActiveStream } = useChatSend(chatScope, {
-  // 任务协同下发的场景标识：TASK（早期下发过 TEST，两者在历史会话里都按任务协同归类，见 utils/session-scene）
-  // dev 环境可以临时改走沙箱场景，见上面的 TASK_SCENE
-  scene: TASK_SCENE,
   // 沙箱代码只在配了环境变量时下发（dev：sb0010），生产不配 → 不入参
   getExtraInputs: () => (TASK_SANDBOX_CODE ? { code: TASK_SANDBOX_CODE } : {}),
   // 显式下发的 voice 播报稿按流式增量进入队列。
@@ -227,81 +221,10 @@ const { sendMessage, sendAskSlotSelection, beginAsrPlaceholder, discardAsrPlaceh
   hideNoviceVoice: false,
 });
 
-/**
- * 初始化介绍的口播：走 usePlainTts（按句切分 → /speech/tts/v2/stream）。
- * mock 消息没有服务端 messageId，走不了 useChatTts / 实时听播那两套，所以这里单独一套。
- */
-const introTts = usePlainTts();
-
-/** 补播监听的事件：个别 WebView 会拦掉无用户手势的自动播放，等第一次触摸再补一次 */
-const INTRO_GESTURE_EVENTS = ["touchstart", "pointerdown"] as const;
-let introGestureRetry: (() => void) | null = null;
-
-function disarmIntroVoiceRetry() {
-  const handler = introGestureRetry;
-  if (!handler) return;
-  introGestureRetry = null;
-  INTRO_GESTURE_EVENTS.forEach(name => document.removeEventListener(name, handler));
-}
-
-/** 给刚发起的一段口播挂上「首触补播」：已经出声就什么都不做 */
-function armIntroVoiceRetry(replay: () => void) {
-  disarmIntroVoiceRetry();
-  const handler = () => {
-    disarmIntroVoiceRetry();
-    if (introTts.started.value) return;
-    replay();
-  };
-  introGestureRetry = handler;
-  INTRO_GESTURE_EVENTS.forEach(name => document.addEventListener(name, handler, { once: true, passive: true }));
-}
-
-/** 播报初始化介绍的正文（从 mock 内容里取）；带 messageId 时把气泡上的播报态也点起来 */
-function speakInitIntro(speech: string, messageId?: string) {
-  const text = String(speech || "").trim();
-  if (!text) return;
-  if (messageId) chatStore.patchMessageById(messageId, { ttsLoading: true });
-  introTts.speak(text);
-  armIntroVoiceRetry(() => introTts.speak(text));
-}
-
-/**
- * 初始化 mock 消息的播报开关：这类消息没有服务端 messageId，走不了 useChatTts，
- * 复用开场白这套 plain tts；再点一次就是停。
- */
-function toggleMockIntroTts(message: UiChatMessage) {
-  const speech = String(message.mockSpeech || getInitIntroSpeech(message.blocks || [])).trim();
-  if (!speech) return;
-  if (introTts.playing.value) {
-    introTts.stop();
-    chatStore.patchMessageById(message.id, { ttsPlaying: false, ttsLoading: false });
-    return;
-  }
-  speakInitIntro(speech, message.id);
-}
-
-/**
- * plain tts 不维护消息上的播报态：按引擎的 playing 回填到气泡，
- * 自动开场白与手动点播报都能看到 spinner / 声波，播完自动回落。
- */
-watch(
-  () => introTts.playing.value,
-  (playing) => {
-    const target = chatStore.messages.find(item => item.role === "ai" && item.mockSpeech && (item.ttsPlaying || item.ttsLoading));
-    if (!target) return;
-    chatStore.patchMessageById(target.id, playing
-      ? { ttsPlaying: true, ttsLoading: false }
-      : { ttsPlaying: false, ttsLoading: false });
-  },
-);
-
 /** 停掉本页两套听播引擎（实时流式 + 历史整段）：换交互 / 离开页面时统一走这里。 */
 function stopSceneTts() {
   realtimeTts.stop();
   stopHistoryTts();
-  // 初始化介绍的口播也一起停：用户开口 / 发送时不该还念着开场白
-  introTts.stop();
-  disarmIntroVoiceRetry();
 }
 
 const voiceTranscript = ref("");
@@ -383,13 +306,40 @@ watch(() => voiceQueryActive.value && asrTipReady.value, (visible) => {
 }, { flush: "post" });
 
 /**
- * 页面统一发送入口：直接走真实接口（首次提问前先续上初始化那一轮的会话）。
- * 发送瞬间同步停掉旧播报，避免旧答案还念着就切到新一轮。
+ * 页面统一发送入口：直接走真实接口；首次提问前先续上初始化那一轮的会话，
+ * 发送瞬间停掉旧播报。
  */
 function sendTaskMessage(payload?: Parameters<typeof sendMessage>[0]) {
+  let nextPayload = payload;
+  // 任意聊天消息发送后：当前对话里的附件卡统一锁定置灰，不再允许编辑
+  // 有已上传图片的附件卡时，把 upload interaction 随本次对话回传（已有组件交互则合并）
+  const uploadInteractions = collectTaskAttachmentUploadInteractions();
+  if (uploadInteractions.length) {
+    const existing = payload?.interaction;
+    const interaction = !existing
+      ? (uploadInteractions.length === 1 ? uploadInteractions[0] : uploadInteractions)
+      : [...(Array.isArray(existing) ? existing : [existing]), ...uploadInteractions];
+    nextPayload = { ...payload, interaction };
+  }
+  lockTaskAttachmentCards();
   applyPendingInitSession();
   stopSceneTts();
-  void sendMessage(payload);
+  void sendMessage(nextPayload);
+}
+
+/** 收集当前对话里已上传、未锁定的任务附件卡对应的 upload interaction（每张卡一项） */
+function collectTaskAttachmentUploadInteractions(): ChatInteraction[] {
+  const interactions: ChatInteraction[] = [];
+  chatStore.messages.forEach((message) => {
+    (message.blocks || []).forEach((block) => {
+      if (block.type !== "attachment") return;
+      const payload = block.payload as TaskAttachmentPayload | undefined;
+      if (!payload || payload.locked) return;
+      const interaction = buildTaskAttachmentUploadInteraction(payload);
+      if (interaction) interactions.push(interaction);
+    });
+  });
+  return interactions;
 }
 
 // 「再次发起其他提问 / 切换会话 / 停止生成」时立刻停掉正在进行的听播（同作业指导页）：
@@ -404,84 +354,12 @@ watch(() => chatStore.activeRequestSeq, () => {
  */
 const pendingInitSessionId = ref<Identifier | null>(null);
 
-/** 等 `/settings` 决定纯净模式的上限（ms）：超时先放行欢迎层，避免整页一直空着 */
-const WELCOME_DECISION_TIMEOUT_MS = 800;
-
 /**
- * 欢迎层的渲染闸门：设置（纯净模式）没拉回来之前先不铺整屏欢迎层。
- *
- * 非纯净模式要直接进自我介绍（mock 内容直接落消息），先铺一层「Hey,SANI」再跳会明显闪一下；
- * 而纯净模式到底开没开取决于 `/settings`，不能凭首帧的默认值拍板，所以整层等这个标记落地再渲染。
+ * 欢迎层的渲染闸门：本页不再铺欢迎层 / 不再下发自我介绍，
+ * 进页面直接切到空白对话页（历史会话入口也复用这个标记）。
  */
 const welcomeDecisionReady = ref(false);
 
-/**
- * 初始化自我介绍：只在「新开一轮会话」时触发（打开历史会话不走）。
- *
- * 现在**不走介绍接口**：直接取 `mock/init-intro` 里预置的开场文案（三套随机挑一套），
- * 落成一条 AI 消息。非纯净模式下**不停留欢迎层**：进来就直接是对话页 + 自我介绍
- * （走助手胶囊、语音输入这些入口跳过来时，先铺一帧「Hey,SANI」再切走会明显闪一下）。
- * 用户提问气泡不显示。
- *
- * - 纯净模式保留原逻辑：什么都不出，停在欢迎层等用户开口；
- * - 消息列表里已经有内容（用户已经自己开口）：mock 不插队，只把页面切到对话态；
- * - mock 里原本就没有 tips（「正在思考」这类过程提示），这里再兜一道，别的对话的 tips 照常显示；
- * - 三套文案的中英文都已就位，正文 / 口播 / 追问卡同套同语言，随机只在这里定一次。
- */
-function showInitIntro() {
-  const start = () => {
-    welcomeDecisionReady.value = true;
-    if (pureMode.value) return;
-    // 一次取齐「渲染用 blocks + 口播文本」：随机套数在这里定下来，后面不再换
-    const intro = getInitIntroContent("task", String(systemStore.header?.Lang || ""));
-    const blocks = intro.blocks;
-    if (!blocks.length) return;
-    const messageId = `ai-intro-${Date.now()}`;
-    // 用户已经自己开口：不再插这条 mock（否则会插到他的提问之后）
-    if (!chatStore.messages.length) {
-      chatStore.messages.push({
-        id: messageId,
-        role: "ai",
-        content: "",
-        // 初始化这轮没有流式过程，tips 一律不落
-        blocks: blocks.filter(block => block.type !== "tips"),
-        loading: false,
-        interrupted: false,
-        sessionId: null,
-        // 纯前端 mock：没有服务端消息 id，点播报走 plain tts（见 toggleMockIntroTts）
-        messageId: null,
-        ttsEnabled: true,
-        // Voice 文案单独带在消息上：这条的口播与气泡正文不是同一段话
-        mockSpeech: intro.speech,
-        processStatus: { phase: "succeeded" },
-      });
-    }
-    // 不走欢迎层的起飞动画，直接切到对话页（onLoad 里同步执行，首帧就是自我介绍）
-    enterChatNow();
-    /**
-     * 开场白跟着念出来：task 念这套文案的 Voice 文本（与显示正文不是同一段话）。
-     * 必须等这一拍落定再开口：onLoad 里的 resetConversation() 会改一次 activeRequestSeq，
-     * 它对应的 watch（stopSceneTts → introTts.stop）是在下一个微任务里跑的 ——
-     * 口播若在这里同步发起，刚发出的 speech/tts/v2/stream 会被那一拍立刻 abort，
-     * Network 里就是一串「已取消」的 stream，口播一声不出。
-     */
-    void nextTick(() => speakInitIntro(intro.speech, messageId));
-  };
-  // 设置由 App.vue 异步拉取（不 await 首屏），进页面时纯净模式可能还没落地；
-  // 没落地就等它回来再判断，否则纯净模式会被当成关闭。闸门挡住欢迎层，避免先闪一下。
-  if (settingsStore.loaded) {
-    start();
-    return;
-  }
-  // 等 `/settings` 不能无限等：超时先把欢迎层放出来，别让整页一直空着。
-  const timer = setTimeout(() => {
-    welcomeDecisionReady.value = true;
-  }, WELCOME_DECISION_TIMEOUT_MS);
-  void settingsStore.load().then(() => {
-    clearTimeout(timer);
-    start();
-  });
-}
 /**
  * 消息列表的 key：只在真正切会话（打开历史 / 新对话）时递增。
  * 初始化拉卡片、首轮建立会话都不再重建列表，页面不会闪一下或像跳了一页。
@@ -677,6 +555,14 @@ function onAskSlotPick(payload: { slot: AskSlotPayload; option: AskSlotOption })
   // 与抽屉提交一致：先把初始化那一轮的会话续上，否则首个问题会落到新会话里
   applyPendingInitSession();
   sendAskSlotSelection({ slot: payload.slot, selectedOptions: [payload.option] });
+}
+
+/**
+ * 多问卡片（scene=task / type=multi_question）统一提交：
+ * 根据选项/输入生成 query 展示并发送，同时把整张卡作答生成的 interaction 数组随请求回传。
+ */
+function onMultiQuestionSubmit(payload: MultiQuestionSubmitPayload) {
+  sendTaskMessage({ text: payload.displayText, interaction: payload.interaction });
 }
 
 /**
@@ -930,6 +816,91 @@ function onGanttOpen(payload: GanttViewPayload) {
   // openGanttView 现在会先等 bridge（最多 BRIDGE_WAIT_MS）再分流，异步结果自行兜底，这里不等
   void openGanttView(payload);
 }
+
+/**
+ * 点任务附件卡：记下「哪条消息的哪一块」与任务清单，跳上传附件页。
+ * 已上传但尚未发送聊天消息的卡仍可再次进入编辑；发送任意消息后卡片锁定置灰、不再响应点击；
+ * 图片回来后由 onShow 消费结果写回同一块（见 applyTaskAttachmentResult）。
+ */
+let attachmentOpening = false;
+function onTaskAttachmentOpen(payload: TaskAttachmentPayload, blockId: string) {
+  if (attachmentOpening) return;
+  if (payload.locked) return;
+  const requirements = payload.attachments || [];
+  if (!requirements.length) return;
+  const message = chatStore.messages.find(msg => (msg.blocks || []).some(block => block.id === blockId));
+  const requestId = createTaskAttachmentRequestId(blockId);
+  const tasks = requirements.map(item => ({
+    id: String(item["task-id"] || ""),
+    title: String(item["task-name"] || ""),
+    type: item.type === "photo" ? "photo" as const : "image" as const,
+  }));
+  saveTaskAttachmentPending({
+    requestId,
+    messageId: String(message?.id || ""),
+    blockId,
+    tasks,
+    requirements,
+    // 再次进入时按任务反显上一次的图片；老数据只有 images（data URL / 远端地址）时按 url 补齐
+    filesByTask: resolveTaskAttachmentFilesByTask(payload, tasks),
+  });
+  attachmentOpening = true;
+  uni.navigateTo({
+    url: `/pages/attachment-upload/index?requestId=${encodeURIComponent(requestId)}`,
+    fail: () => { attachmentOpening = false; },
+  });
+  setTimeout(() => { attachmentOpening = false; }, 800);
+}
+
+/** 上传附件页确认后回到本页：把图片与提交信息写回附件块（按消息 id，避免切会话串写） */
+function applyTaskAttachmentResult(result: { messageId: string; blockId: string; images: string[]; files: TaskAttachmentFile[]; groups?: TaskAttachmentTaskGroup[] }) {
+  if (!result.images.length) return;
+  const target = (result.messageId && chatStore.messages.find(msg => msg.id === result.messageId))
+    || chatStore.messages.find(msg => (msg.blocks || []).some(block => block.id === result.blockId));
+  if (!target) return;
+  const blocks = (target.blocks || []).map(block => block.id === result.blockId
+    ? {
+        ...block,
+        payload: {
+          ...block.payload,
+          images: result.images,
+          files: result.files,
+          groupFiles: result.groups || [],
+        },
+      }
+    : block);
+  chatStore.patchMessageById(target.id, { blocks });
+  // 轮播图插在卡片上方，回到底部会把刚更新的卡片顶出视口：优先把这一块滚到视野中间
+  void nextTick(() => {
+    const anchor = typeof document !== "undefined" ? document.getElementById(result.blockId) : null;
+    if (anchor) {
+      anchor.scrollIntoView({ block: "center" });
+      return;
+    }
+    chatStore.scrollToBottom(true);
+  });
+}
+
+/**
+ * 任意聊天消息发送后：当前对话里的附件卡统一锁定，卡片置灰且不再响应点击。
+ * 发送之后再去改附件，会和后端已经收到的清单对不上。
+ */
+function lockTaskAttachmentCards() {
+  chatStore.messages.forEach((message) => {
+    const blocks = message.blocks || [];
+    const unlocked = blocks.some((block) => {
+      const payload = block.payload as TaskAttachmentPayload | undefined;
+      return block.type === "attachment" && !payload?.locked;
+    });
+    if (!unlocked) return;
+    const next = blocks.map((block) => {
+      const payload = block.payload as TaskAttachmentPayload | undefined;
+      if (block.type !== "attachment" || !payload || payload.locked) return block;
+      return { ...block, payload: { ...payload, locked: true } };
+    });
+    chatStore.patchMessageById(message.id, { blocks: next });
+  });
+}
 /**
  * 多步骤卡的回答只播当前这一步；翻页后换了步骤要念新的一步。
  * 只认属于这条消息的核对卡：一个对话里有多轮步骤条时，页面级的「当前步」可能是别的一轮停留的步骤，
@@ -949,11 +920,6 @@ function resolveActiveStepId(msg: UiChatMessage | undefined) {
  */
 function onTtsClick(index: number, textOverride = "") {
   const msg = chatStore.messages[index];
-  // 初始化 mock 消息：没有服务端 id，走开场白那套 plain tts
-  if (msg?.mockSpeech) {
-    toggleMockIntroTts(msg);
-    return;
-  }
   const messageId = msg?.messageId;
   if (messageId == null || msg?.sessionId == null) return;
   // 小结这类「要念的文本不在消息正文里」的播报用独立判重键，免得和步骤播报互相停
@@ -1324,11 +1290,13 @@ onLoad((options) => {
   }
   // 进入即起一轮干净会话（返回首页再进会重新开一轮）；发送场景由 useChatSend 固定为 TEST。
   chatStore.resetConversation();
+  // 默认展示多问卡片 mock（多选 + 单选，均带选项与自定义输入框）
+  chatStore.messages = [createMockMultiQuestionMessage()];
   chatStore.showQuickPrompts = false;
   chatStore.showQuickList = false;
-  // 每次进入保留欢迎首页；纯净模式只在开始对话后显示顶部菜单。
-  // 新会话先出自我介绍（历史会话上面已经 return，不会重复出内容）。
-  showInitIntro();
+  // 不再下发本地自我介绍：直接切到空白对话页，等用户主动提问。
+  welcomeDecisionReady.value = true;
+  enterChatNow();
 });
 
 onMounted(() => {
@@ -1344,6 +1312,9 @@ onShow(() => {
   syncWindowHeight();
   // 回到本页：解除「被压栈」标记，可见性 / resume 兜底重新对本页生效
   pagePushedAway = false;
+  // 从上传附件页回来：把图片写回附件卡（取一次即清）
+  const attachmentResult = consumeTaskAttachmentResult();
+  if (attachmentResult) applyTaskAttachmentResult(attachmentResult);
   // 页面可见才接管遥控器：注册后原生会拦截按键（含返回键），压在栈里时必须放回去
   remoteKeyActive.value = true;
   const sessionId = consumePendingHistorySession("TASK");
@@ -1378,7 +1349,6 @@ onUnload(() => {
   stopSceneTts();
   clearAutoOpenTimer();
   stopNativeResume();
-  disarmIntroVoiceRetry();
   if (typeof document !== "undefined") document.removeEventListener("visibilitychange", handleHostVisible);
 });
 const voiceHoldActive = ref(false);
@@ -1517,7 +1487,9 @@ const startVoiceQueryFromGesture = useVoiceQueryGesture({
         @ask-slot-open="onAskSlotOpen"
         @ask-slot-pick="onAskSlotPick"
         @ask-slot-submit="onAskSlotSubmit"
+        @multi-question-submit="onMultiQuestionSubmit"
         @gantt-open="onGanttOpen"
+        @attachment-open="onTaskAttachmentOpen"
         @tts-click="onTtsClick"
         @tts-stop="stopSceneTts"
         @feedback-change="onFeedbackChange"

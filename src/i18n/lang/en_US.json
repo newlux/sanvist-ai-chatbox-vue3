@@ -304,6 +304,9 @@
   "input-hold-to-talk": "Hold to talk",
   "input-placeholder": "Enter your message",
   "slot-complete-selection": "Please complete the current selection",
+  "multi-question-submitted": "Submitted",
+  "multi-question-empty-answer": "No selection",
+  "multi-question-step-progress": "Question {current}/{total}",
   "podcast-quick-nav-alerts": "Alerts",
   "podcast-quick-nav-ask": "Ask",
   "qrcode-title": "QR code",
@@ -429,5 +432,6 @@
   "duplex-close": "Turn off duplex voice",
   "duplex-starting": "Starting voice conversation…",
   "duplex-listening": "I’m listening...",
-  "duplex-unavailable": "Continuous audio capture is unavailable on this device"
+  "duplex-unavailable": "Continuous audio capture is unavailable on this device",
+  "multi-question-custom-input": "Custom input"
 }

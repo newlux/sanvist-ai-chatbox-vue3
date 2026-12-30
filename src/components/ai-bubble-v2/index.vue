@@ -80,6 +80,7 @@ const emit = defineEmits([
   "ask-slot-open",
   "ask-slot-pick",
   "ask-slot-submit",
+  "multi-question-submit",
   "guide-step-open",
   "guide-suggestion-open",
   "tts-click",
@@ -98,6 +99,7 @@ const emit = defineEmits([
   "assistant-navigation-confirm",
   "guide-check-step-select",
   "gantt-open",
+  "attachment-open",
 ]);
 
 /**
@@ -583,6 +585,11 @@ function onAskSlotSubmit(payload) {
   emit("ask-slot-submit", payload);
 }
 
+/** 多问卡片逐题提交：interaction 继续上抛给页面随请求回传 */
+function onMultiQuestionSubmit(payload) {
+  emit("multi-question-submit", payload);
+}
+
 /** 跳转确认块（配件助手）：块只在 auto_open 时抛一次，继续上抛给页面开弹框 */
 function onAssistantNavigationOpen(payload) {
   emit("assistant-navigation-open", payload);
@@ -604,6 +611,11 @@ function onGuideSuggestionOpen(payload, auto = false) {
 /** 点调度视图入口卡：继续往上抛，由页面存数据并跳横屏调度视图 */
 function onGanttOpen(payload) {
   emit("gantt-open", payload);
+}
+
+/** 点任务附件卡：payload + 块 id 继续上抛给消息列表 / 页面 */
+function onAttachmentOpen(payload, blockId) {
+  emit("attachment-open", payload, blockId);
 }
 
 /** 点核对卡步骤条某一段：继续往上抛给消息列表 / 页面 */
@@ -875,12 +887,14 @@ onBeforeUnmount(() => cancelVoiceArrival?.());
           @ask-slot-open="onAskSlotOpen"
           @ask-slot-pick="onAskSlotPick"
           @ask-slot-submit="onAskSlotSubmit"
+          @multi-question-submit="onMultiQuestionSubmit"
           @assistant-navigation-open="onAssistantNavigationOpen"
           @assistant-navigation-confirm="onAssistantNavigationConfirm"
           @guide-step-open="onGuideStepOpen"
           @guide-suggestion-open="onGuideSuggestionOpen"
           @guide-check-step-select="onGuideCheckStepSelect"
           @gantt-open="onGanttOpen"
+          @attachment-open="onAttachmentOpen"
         >
           <template #tip-status="{ status }">
             <view v-if="formatProcessSubtitle(status)" class="ai-bubble-v2__process-subtitle ai-bubble-v2__tip-status">

@@ -8,6 +8,7 @@ import type {
   GanttViewPayload,
   GuideStepPayload,
   GuideStepSelectEvent,
+  MultiQuestionSubmitPayload,
 } from "@/api/chat/types";
 import AnswerBlock from "./blocks/AnswerBlock.vue";
 import AskSlotBlock from "./blocks/AskSlotBlock.vue";
@@ -23,10 +24,12 @@ import GuideStepBlock from "./blocks/GuideStepBlock.vue";
 import GuideSuggestionBlock from "./blocks/GuideSuggestionBlock.vue";
 import GuideVideoBlock from "./blocks/GuideVideoBlock.vue";
 import MetricBlock from "./blocks/MetricBlock.vue";
+import MultiQuestionBlock from "./blocks/MultiQuestionBlock.vue";
 import ReportCardBlock from "./blocks/ReportCardBlock.vue";
 import StatusBlock from "./blocks/StatusBlock.vue";
 import SuggestionBlock from "./blocks/SuggestionBlock.vue";
 import TableBlock from "./blocks/TableBlock.vue";
+import TaskAttachmentBlock from "./blocks/TaskAttachmentBlock.vue";
 import ThinkBlock from "./blocks/ThinkBlock.vue";
 import ToolCallBlock from "./blocks/ToolCallBlock.vue";
 import VoiceBlock from "./blocks/VoiceBlock.vue";
@@ -109,6 +112,7 @@ const emit = defineEmits([
   "ask-slot-open",
   "ask-slot-pick",
   "ask-slot-submit",
+  "multi-question-submit",
   "assistant-navigation-open",
   "assistant-navigation-confirm",
   "guide-step-open",
@@ -117,6 +121,7 @@ const emit = defineEmits([
   "card-ready",
   "card-height",
   "gantt-open",
+  "attachment-open",
   "tts-click",
   "copy-click",
   "share-click",
@@ -146,6 +151,11 @@ function onAskSlotSubmit(payload: AskSlotSubmitPayload) {
   emit("ask-slot-submit", payload);
 }
 
+/** 多问卡片（multi_question）逐题提交：interaction 继续上抛，由页面随请求回传 */
+function onMultiQuestionSubmit(payload: MultiQuestionSubmitPayload) {
+  emit("multi-question-submit", payload);
+}
+
 /** 跳转确认块（配件助手）：块自身不占位，只在 auto_open 时把 payload 往上抛给页面开弹框 */
 function onAssistantNavigationOpen(payload: AssistantNavigationPayload) {
   emit("assistant-navigation-open", payload);
@@ -159,6 +169,11 @@ function onAssistantNavigationConfirm(payload: AssistantNavigationPayload, actio
 /** 点调度视图入口卡：整包数据继续往上抛，由页面存数据并跳横屏调度视图 */
 function onGanttOpen(payload: GanttViewPayload) {
   emit("gantt-open", payload);
+}
+
+/** 点任务附件卡：payload 与块 id 一起上抛，页面按块 id 记下回来要回写哪一条消息 */
+function onAttachmentOpen(block: Record<string, any>) {
+  emit("attachment-open", block.payload, block.id);
 }
 
 function onGuideStepOpen(payload: GuideStepPayload, auto = false) {
@@ -242,6 +257,13 @@ function onGuideCheckShare(payload: { element: HTMLElement | null }) {
     @pick="onAskSlotPick"
     @submit="onAskSlotSubmit"
   />
+  <!-- 多问卡片（scene=task / type=multi_question）：逐题作答，回传 interaction -->
+  <MultiQuestionBlock
+    v-else-if="block.type === 'multi-question'"
+    :payload="block.payload"
+    :disabled="loading"
+    @submit="onMultiQuestionSubmit"
+  />
   <!-- 跳转确认块（navigation 积木）：维修助理就地内联成卡；配件助手只做 auto_open 触发，不占视觉位置 -->
   <AssistantNavigationBlock
     v-else-if="block.type === 'assistant-navigation'"
@@ -286,6 +308,13 @@ function onGuideCheckShare(payload: { element: HTMLElement | null }) {
     @share-click="onGuideCheckShare"
   />
   <TableBlock v-else-if="block.type === 'table'" :payload="block.payload" />
+  <!-- 任务附件卡（COMPONENT scene=task / type=attachment）：点卡片去上传附件页，回来把图片写回这块 -->
+  <TaskAttachmentBlock
+    v-else-if="block.type === 'attachment'"
+    :payload="block.payload"
+    :dom-id="block.id"
+    @open="onAttachmentOpen(block)"
+  />
   <!-- 听汇报入口卡（<WORK_REPORT> / <REPORT_STYLE> 命中后追加）：不再自动跳播报页，点卡片才跳 -->
   <ReportCardBlock v-else-if="block.type === 'report-card'" :payload="block.payload" :dark="dark" />
   <!-- 调度视图入口卡（COMPONENT scene=task / type=gantt）：点它跳横屏调度视图并带上整包数据 -->

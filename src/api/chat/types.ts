@@ -36,13 +36,111 @@ export type ChatFile = LocalChatFile | RemoteChatFile;
 export type ChatResponseMode = "streaming" | "blocking";
 
 export interface SendChatMessageParams {
-  query: string;
+  query?: string;
   user?: string;
   conversationId: Identifier | null;
   language?: string;
   inputs?: ChatInput;
   files?: ChatFile[];
   responseMode?: ChatResponseMode;
+  /**
+   * 交互协议字段：无组件操作时传 null；用户操作 multi_question 组件后
+   * 传本次操作对象数组（每道作答的题一项），并与根据选项/输入生成的 query 一起发送。
+   */
+  interaction?: ChatInteraction | ChatInteraction[] | null;
+}
+
+/** 交互组件选项：label 展示 / 回传文案，value 结构化值；disabled 为 true 时不可选。 */
+export interface InteractionOption extends Record<string, unknown> {
+  label: string;
+  value: string;
+  id?: string;
+  disabled?: boolean;
+}
+
+/** 交互组件内联输入框 */
+export interface InteractionInput extends Record<string, unknown> {
+  placeholder?: string;
+  required?: boolean;
+}
+
+/** 多问组件里的单个问题（COMPONENT type=multi_question / data.steps[]） */
+export interface MultiQuestionStep extends Record<string, unknown> {
+  /** 问题 ID，回传给 interaction.target.stepId */
+  id: string;
+  title: string;
+  confirmation_question: string;
+  options: InteractionOption[];
+  selectionMode: "single" | "multiple";
+  allowEmpty: boolean;
+  input?: InteractionInput;
+}
+
+/** 多问组件载荷（SSE event=multi_question / COMPONENT type=multi_question 的 data） */
+export interface MultiQuestionPayload extends Record<string, unknown> {
+  /** 组件 ID，回传给 interaction.target.componentId */
+  id: string;
+  scene?: string;
+  steps: MultiQuestionStep[];
+}
+
+/** 任务附件上传分组（upload interaction 的 payload.attachments 项） */
+export interface TaskAttachmentUploadGroup extends Record<string, unknown> {
+  "task-id": string;
+  "task-name": string;
+  /** 该任务下已上传图片的公网地址列表 */
+  url_list: string[];
+}
+
+/** 任务附件按任务分组的文件（上传页回传 / 再次进入反显 / 拼接 upload interaction） */
+export interface TaskAttachmentTaskGroup {
+  "task-id": string;
+  "task-name": string;
+  files: TaskAttachmentFile[];
+}
+
+/** 任务附件查询结果里的单个文件 */
+export interface TaskAttachmentQueryFile extends Record<string, unknown> {
+  type: "image" | "video";
+  url: string;
+  objectKey?: string;
+}
+
+/** 任务附件查询（COMPONENT scene=task / type=attachment_query）：下发某任务已上传的附件 */
+export interface TaskAttachmentQueryPayload extends Record<string, unknown> {
+  "task-id": string;
+  "task-name": string;
+  files: TaskAttachmentQueryFile[];
+}
+
+/** interaction.payload：按 action 取用对应字段，未使用字段省略 */
+export interface ChatInteractionPayload extends Record<string, unknown> {
+  selectedOptions?: InteractionOption[];
+  selectedOptionTexts?: string[];
+  selectedOptionValues?: string[];
+  answerText?: string;
+  tabId?: string;
+  attachments?: TaskAttachmentUploadGroup[];
+}
+
+/** 组件操作统一回传结构（接口文档 3.2） */
+export interface ChatInteraction {
+  target: {
+    componentId: string;
+    /** 仅多问组件回传当前问题 id */
+    stepId?: string;
+  };
+  action: "select" | "submit" | "upload";
+  payload: ChatInteractionPayload;
+  source?: "user" | "system";
+}
+
+/** 多问组件提交事件：payload 带上用于用户气泡 / query 的文案 */
+export interface MultiQuestionSubmitPayload {
+  componentId: string;
+  /** 多问卡片本次作答生成的 interaction 数组（单题也是数组） */
+  interaction: ChatInteraction[];
+  displayText: string;
 }
 
 /** Dify blocking 模式的完整回答。 */
@@ -446,11 +544,66 @@ export interface GanttViewPayload extends Record<string, unknown> {
   isDark?: boolean;
 }
 
+/** 附件上传要求：按任务列一项，type 由算法指定图片或现场照片 */
+export interface TaskAttachmentRequirement {
+  /** 任务 ID，创建任务场景为 "new" */
+  "task-id": string;
+  "task-name": string;
+  type: "image" | "photo";
+}
+
+/**
+ * 任务附件卡（COMPONENT scene=task / type=attachment）：
+ *
+ * - 协议字段（id / title / description / attachments）由算法下发；
+ * - images / files / groupFiles 保存上传结果，供再次编辑和发消息时提交；
+ * - 发送聊天消息后将 locked 设为 true，卡片置灰且不可点击。
+ */
+export interface TaskAttachmentPayload extends Record<string, unknown> {
+  id: string;
+  title: string;
+  description?: string;
+  attachments: TaskAttachmentRequirement[];
+  /** 任务数：缺省按 attachments.length */
+  taskCount?: number;
+  /** 展示用图片地址（COS presignedUrl），按选择顺序 */
+  images?: string[];
+  /** 提交用图片信息（objectKey / fileUrl），与 images 同序 */
+  files?: TaskAttachmentFile[];
+  /** 按任务分组的上传结果（upload interaction 与再次进入反显用），前端扩展 */
+  groupFiles?: TaskAttachmentTaskGroup[];
+  /** 发送聊天消息后，卡片置灰且不再响应点击 */
+  locked?: boolean;
+}
+
+/**
+ * 任务附件里的一张图片：
+ * presignedUrl 带签名和有效期，只用于展示；提交后端要 objectKey + fileUrl。
+ */
+export interface TaskAttachmentFile {
+  /** 展示地址（COS presignedUrl） */
+  url: string;
+  /** COS 对象键 */
+  objectKey?: string;
+  /** COS 公网地址 */
+  fileUrl?: string;
+}
+
 export interface RichContentEvent {
-  event: "suggestion" | "table" | "chart" | "metric" | "image" | "video" | "source" | "ask_slot"
-    | "assistant_navigation" | "guide_step" | "guide_check" | "guide_suggestion" | "guide_lead" | "gantt" | "voice";
+  event: "suggestion" | "table" | "chart" | "metric" | "source" | "ask_slot"
+    | "multi_question" | "assistant_navigation" | "guide_step" | "guide_check" | "guide_suggestion" | "guide_lead"
+    | "gantt" | "attachment" | "voice";
   conversationId: Identifier;
   messageId: Identifier;
+  taskId?: Identifier;
+  data: Record<string, unknown>;
+}
+
+/** 展示型媒体帧属于当前请求，不依赖组件 ID 或会话引用。 */
+export interface MediaContentEvent {
+  event: "image" | "video";
+  conversationId?: Identifier;
+  messageId?: Identifier;
   taskId?: Identifier;
   data: Record<string, unknown>;
 }
@@ -543,6 +696,7 @@ export type ChatStreamEvent =
   | TipsEvent
   | SubtitleEvent
   | RichContentEvent
+  | MediaContentEvent
   | ProtocolEvent
   | AnswerLayoutEvent
   | MessageEndEvent;
@@ -622,13 +776,17 @@ export interface ChatMessage {
   inputs: Record<string, unknown>;
   query: string;
   answer: string;
+  /**
+   * 新版链路（dsh client-api）历史消息的组件事件数组：按顺序保存正文（event=message）与组件
+   * （event=table / voice / …，带 scene / data）。旧消息没有该字段，仍从 answer 里的
+   * `<COMPONENT>` 协议解析（见 extractDifyHistoryBlocks）。
+   */
+  events?: unknown;
   messageFiles: MessageFile[];
   feedback: Feedback | null;
   retrieverResources: Record<string, unknown>[];
   createdAt: number;
   status?: string;
-  /** 历史消息附带的顶层事件序列（如 event=echarts 的图表 option），仅用于回看还原富内容卡片 */
-  events?: Record<string, unknown>[];
 }
 
 export interface SubmitFeedbackParams {
@@ -767,6 +925,19 @@ export interface ChatFileUploadResult {
   url?: string;
   createdBy?: string;
   createdAt?: number;
+  /**
+   * COS 直传（POST /tools/cos/upload）响应字段：
+   * - presignedUrl：带签名与有效期的访问地址，只用于展示（轮播图 / 缩略图）；
+   * - objectKey / fileUrl：确认任务附件时回传给后端，不要用 presignedUrl 代替。
+   */
+  presignedUrl?: string;
+  objectKey?: string;
+  fileUrl?: string;
+  gatewayUrl?: string;
+  bucket?: string;
+  region?: string;
+  httpMethod?: string;
+  expireTime?: number;
 }
 
 export interface TextToSpeechResult {

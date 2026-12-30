@@ -57,7 +57,12 @@ export function createSseSession(options: SseSessionOptions): SseSession {
 
     receivedEvent = true;
     try {
-      options.onEvent(JSON.parse(data));
+      const payload = JSON.parse(data);
+      const eventName = frame.split(/\r?\n/).find(line => line.startsWith("event:"))?.slice(6).trim();
+      // 媒体协议的事件名位于 SSE header，JSON 载荷本身只有 type/data。
+      options.onEvent(eventName === "sanvist/component" && payload && typeof payload === "object" && !Array.isArray(payload)
+        ? { ...payload, event: eventName }
+        : payload);
     }
     catch {
       // 后端偶发非 JSON 负载（如纯文本错误信息），原样透传给上层判断

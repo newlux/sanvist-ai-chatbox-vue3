@@ -10,10 +10,15 @@ import type {
   AskSlotOption,
   AskSlotPayload,
   AskSlotSubmitPayload,
+  ChatInteraction,
   GuideStepItem,
   GuideStepPayload,
   GuideStepSelectEvent,
   GuideSuggestionPayload,
+  MultiQuestionSubmitPayload,
+  TaskAttachmentFile,
+  TaskAttachmentPayload,
+  TaskAttachmentTaskGroup,
 } from "@/api/chat/types";
 import type { TodayListenBroadcast } from "@/api/listen-broadcast/types";
 import type { AttachmentSource } from "@/hooks/useComposerAttachments";
@@ -76,6 +81,7 @@ import { clearPendingRepairCallback, consumePendingRepairCallback, parseRepairCa
 import { openRepairAssistant } from "@/utils/repair-h5";
 import { clearReturnToWelcome, consumeReturnToWelcome, markReturnToWelcome, navigateToScene } from "@/utils/scene-navigation";
 import { consumePendingHistorySession, getSessionId, navigateToSessionScene, peekPendingHistorySession, readSessionIdFromOptions } from "@/utils/session-scene";
+import { buildTaskAttachmentUploadInteraction, consumeTaskAttachmentResult, createTaskAttachmentRequestId, resolveTaskAttachmentFilesByTask, saveTaskAttachmentPending } from "@/utils/task-attachment-flow";
 import VoiceRecorder from "@/utils/voiceRecorder.js";
 
 defineOptions({ name: "TaskPcPage" });
@@ -324,7 +330,6 @@ const {
   cancelActiveStream,
 } = useChatSend(chatScope, {
   hideNoviceVoice: false,
-  scene: "TASK",
   user: TASK_PC_DEVICE_NO,
   getExtraInputs: () => ({ deviceModel: TASK_PC_DEVICE_MODEL }),
   // 问答完成、答案文字开始渲染就自动听播（不等 workflow_finished / message_end）：
@@ -346,8 +351,53 @@ const {
  * 避免旧播报一直响到新答案文字出来才被替换。
  */
 function sendMessage(payload?: Parameters<typeof sendChatMessage>[0]) {
+  let nextPayload = payload;
+  // 任意聊天消息发送后：当前对话里的附件卡统一锁定置灰，不再允许编辑
+  // 有已上传图片的附件卡时，把 upload interaction 随本次对话回传（已有组件交互则合并）
+  const uploadInteractions = collectTaskAttachmentUploadInteractions();
+  if (uploadInteractions.length) {
+    const existing = payload?.interaction;
+    const interaction = !existing
+      ? (uploadInteractions.length === 1 ? uploadInteractions[0] : uploadInteractions)
+      : [...(Array.isArray(existing) ? existing : [existing]), ...uploadInteractions];
+    nextPayload = { ...payload, interaction };
+  }
+  lockTaskAttachmentCards();
   realtimeTts.stop();
-  return sendChatMessage(payload);
+  return sendChatMessage(nextPayload);
+}
+
+/** 收集当前对话里已上传、未锁定的任务附件卡对应的 upload interaction（每张卡一项） */
+function collectTaskAttachmentUploadInteractions(): ChatInteraction[] {
+  const interactions: ChatInteraction[] = [];
+  chatStore.messages.forEach((message) => {
+    (message.blocks || []).forEach((block) => {
+      if (block.type !== "attachment") return;
+      const payload = block.payload as TaskAttachmentPayload | undefined;
+      if (!payload || payload.locked) return;
+      const interaction = buildTaskAttachmentUploadInteraction(payload);
+      if (interaction) interactions.push(interaction);
+    });
+  });
+  return interactions;
+}
+
+/** 任意聊天消息发送后：当前对话里的附件卡统一锁定，卡片置灰且不再响应点击 */
+function lockTaskAttachmentCards() {
+  chatStore.messages.forEach((message) => {
+    const blocks = message.blocks || [];
+    const unlocked = blocks.some((block) => {
+      const payload = block.payload as TaskAttachmentPayload | undefined;
+      return block.type === "attachment" && !payload?.locked;
+    });
+    if (!unlocked) return;
+    const next = blocks.map((block) => {
+      const payload = block.payload as TaskAttachmentPayload | undefined;
+      if (block.type !== "attachment" || !payload || payload.locked) return block;
+      return { ...block, payload: { ...payload, locked: true } };
+    });
+    chatStore.patchMessageById(message.id, { blocks: next });
+  });
 }
 
 /** 用户主动点出来的提问（快捷问题 / 推荐追问 / 作业指导卡片） */
@@ -688,6 +738,72 @@ function onAskSlotSubmit(payload: AskSlotSubmitPayload) {
  */
 function onAskSlotPick(payload: { slot: AskSlotPayload; option: AskSlotOption }) {
   sendAskSlotSelection({ slot: payload.slot, selectedOptions: [payload.option] });
+}
+
+/**
+ * 多问卡片（scene=task / type=multi_question）统一提交：
+ * 根据选项/输入生成 query 展示并发送，同时把整张卡作答生成的 interaction 数组随请求回传。
+ */
+function onMultiQuestionSubmit(payload: MultiQuestionSubmitPayload) {
+  sendMessage({ text: payload.displayText, interaction: payload.interaction });
+}
+
+/** 点任务附件卡：记下回写目标与任务清单，跳上传附件页；发送任意消息前仍可编辑，图片回来后由 onShow 写回同一块 */
+let attachmentOpening = false;
+function onTaskAttachmentOpen(payload: TaskAttachmentPayload, blockId: string) {
+  if (attachmentOpening) return;
+  if (payload.locked) return;
+  const requirements = payload.attachments || [];
+  if (!requirements.length) return;
+  const message = chatStore.messages.find(msg => (msg.blocks || []).some(block => block.id === blockId));
+  const requestId = createTaskAttachmentRequestId(blockId);
+  const tasks = requirements.map(item => ({
+    id: String(item["task-id"] || ""),
+    title: String(item["task-name"] || ""),
+    type: item.type === "photo" ? "photo" as const : "image" as const,
+  }));
+  saveTaskAttachmentPending({
+    requestId,
+    messageId: String(message?.id || ""),
+    blockId,
+    tasks,
+    requirements,
+    filesByTask: resolveTaskAttachmentFilesByTask(payload, tasks),
+  });
+  attachmentOpening = true;
+  uni.navigateTo({
+    url: `/pages/attachment-upload/index?requestId=${encodeURIComponent(requestId)}`,
+    fail: () => { attachmentOpening = false; },
+  });
+  setTimeout(() => { attachmentOpening = false; }, 800);
+}
+
+/** 上传附件页确认后回到本页：把图片与提交信息写回附件块（按消息 id，避免切会话串写） */
+function applyTaskAttachmentResult(result: { messageId: string; blockId: string; images: string[]; files: TaskAttachmentFile[]; groups?: TaskAttachmentTaskGroup[] }) {
+  if (!result.images.length) return;
+  const target = (result.messageId && chatStore.messages.find(msg => msg.id === result.messageId))
+    || chatStore.messages.find(msg => (msg.blocks || []).some(block => block.id === result.blockId));
+  if (!target) return;
+  const blocks = (target.blocks || []).map(block => block.id === result.blockId
+    ? {
+        ...block,
+        payload: {
+          ...block.payload,
+          images: result.images,
+          files: result.files,
+          groupFiles: result.groups || [],
+        },
+      }
+    : block);
+  chatStore.patchMessageById(target.id, { blocks });
+  void nextTick(() => {
+    const anchor = typeof document !== "undefined" ? document.getElementById(result.blockId) : null;
+    if (anchor) {
+      anchor.scrollIntoView({ block: "center" });
+      return;
+    }
+    chatStore.scrollToBottom(true);
+  });
 }
 
 /** 指导步骤卡片（COMPONENT scene=guide / type=step）：单步点一下进入下一轮，多步选好后确认回发。 */
@@ -2144,6 +2260,9 @@ const stopNativeResume = onNativeEvent("resume", () => {
 
 onShow(() => {
   syncWindowHeight();
+  // 从上传附件页回来：把图片写回附件卡（取一次即清）
+  const attachmentResult = consumeTaskAttachmentResult();
+  if (attachmentResult) applyTaskAttachmentResult(attachmentResult);
   // 页面可见才接管遥控器：注册后原生会拦截按键（含返回键），压在栈里时必须放回去
   remoteKeyActive.value = true;
   const sessionId = consumePendingHistorySession("ASK", "PODCAST");
@@ -2359,6 +2478,7 @@ const startVoiceQueryFromGesture = useVoiceQueryGesture({
         @ask-slot-open="onAskSlotOpen"
         @ask-slot-pick="onAskSlotPick"
         @ask-slot-submit="onAskSlotSubmit"
+        @multi-question-submit="onMultiQuestionSubmit"
         @assistant-navigation-open="onAssistantNavigationOpen"
         @assistant-navigation-confirm="onAssistantNavigationConfirm"
         @assistant-callback-open="onAssistantCallbackOpen"
@@ -2366,6 +2486,7 @@ const startVoiceQueryFromGesture = useVoiceQueryGesture({
         @guide-suggestion-open="onGuideSuggestionOpen"
         @guide-check-step-select="onGuideCheckStepSelect"
         @step-card-ready="focusGuideStepCardAtTop"
+        @attachment-open="onTaskAttachmentOpen"
         @tts-click="onTtsClick"
         @tts-stop="stopSceneTts"
         @feedback-change="onFeedbackChange"

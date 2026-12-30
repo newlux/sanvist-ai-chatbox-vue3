@@ -7,10 +7,13 @@ import type {
   AskSlotOption,
   AskSlotPayload,
   AskSlotSubmitPayload,
+  ChatInteraction,
   GuideStepItem,
   GuideStepPayload,
   GuideStepSelectEvent,
   GuideSuggestionPayload,
+  MultiQuestionSubmitPayload,
+  TaskAttachmentPayload,
 } from "@/api/chat/types";
 import type { TodayListenBroadcast } from "@/api/listen-broadcast/types";
 import type { AttachmentSource } from "@/hooks/useComposerAttachments";
@@ -71,6 +74,7 @@ import { clearPendingRepairCallback, consumePendingRepairCallback, parseRepairCa
 import { openRepairAssistant } from "@/utils/repair-h5";
 import { clearReturnToWelcome, consumeReturnToWelcome, markReturnToWelcome, navigateToScene } from "@/utils/scene-navigation";
 import { consumePendingHistorySession, getSessionId, getSessionScene, navigateToSessionScene, peekPendingHistorySession, readSessionIdFromOptions } from "@/utils/session-scene";
+import { buildTaskAttachmentUploadInteraction, clearTaskAttachmentPending, consumeTaskAttachmentResult, createTaskAttachmentRequestId, resolveTaskAttachmentFilesByTask, saveTaskAttachmentPending } from '@/utils/task-attachment-flow';
 import VoiceRecorder from "@/utils/voiceRecorder.js";
 
 defineOptions({ name: "AiChatPage" });
@@ -213,6 +217,7 @@ const {
   stopGenerating,
   cancelActiveStream,
 } = useChatSend(undefined, {
+  prepareInteraction: prepareTaskAttachmentInteraction,
   // 问答完成、答案文字开始渲染就自动听播（不等 workflow_finished / message_end）：
   // 第一块 answer 文字到达即开播，后续文字流式增量续播，音频按原文顺序排队播放。
   onAiAnswerDelta({ aiMsgId, delta, ended }) {
@@ -236,9 +241,88 @@ function sendMessage(payload?: Parameters<typeof sendChatMessage>[0]) {
   return sendChatMessage(payload);
 }
 
+function onMultiQuestionSubmit({ displayText, interaction }: MultiQuestionSubmitPayload) {
+  void sendMessage({ text: displayText, interaction });
+}
+
 /** 用户主动点出来的提问（快捷问题 / 推荐追问 / 作业指导卡片） */
 function sendUserPrompt(query: string) {
   sendQuickPrompt(query);
+}
+
+let attachmentRequestId = '';
+
+function onTaskAttachmentOpen(payload: TaskAttachmentPayload, blockId: string, messageId?: string) {
+  if (attachmentRequestId || payload.locked) return;
+  const requirements = payload.attachments || [];
+  if (!messageId || !requirements.length) {
+    uni.showToast({ title: '任务附件信息已失效，请刷新后重试', icon: 'none' });
+    return;
+  }
+  const tasks = requirements.map(item => ({
+    id: String(item['task-id'] ?? ''),
+    title: String(item['task-name'] ?? ''),
+    type: item.type === 'photo' ? 'photo' as const : 'image' as const,
+  }));
+  const requestId = createTaskAttachmentRequestId(blockId);
+  attachmentRequestId = requestId;
+  saveTaskAttachmentPending({
+    requestId,
+    messageId,
+    blockId,
+    tasks,
+    requirements,
+    filesByTask: resolveTaskAttachmentFilesByTask(payload, tasks),
+  });
+  uni.navigateTo({
+    url: `/pages/attachment-upload/index?requestId=${encodeURIComponent(requestId)}`,
+    fail: (error) => {
+      clearTaskAttachmentPending();
+      attachmentRequestId = '';
+      logger.warn('打开任务附件上传页失败', error);
+      uni.showToast({ title: '无法打开附件上传页，请重试', icon: 'none' });
+    },
+  });
+}
+
+function applyTaskAttachmentResult() {
+  if (!attachmentRequestId) return;
+  const result = consumeTaskAttachmentResult(attachmentRequestId);
+  attachmentRequestId = '';
+  if (!result?.images.length) return;
+  const message = chatStore.messages.find(item => item.id === result.messageId);
+  const block = message?.blocks?.find(item => item.id === result.blockId && item.type === 'attachment');
+  if (!block || !message?.blocks) return;
+  chatStore.patchMessageById(message.id, {
+    blocks: message.blocks.map(item => item === block ? {
+      ...block,
+      payload: {
+        ...block.payload,
+        status: 'uploaded',
+        images: result.images,
+        files: result.files,
+        groupFiles: result.groups || [],
+      },
+    } : item),
+  });
+}
+
+function prepareTaskAttachmentInteraction(existing: ChatInteraction | ChatInteraction[] | null) {
+  const uploads: ChatInteraction[] = [];
+  for (const message of chatStore.messages) {
+    const blocks = message.blocks;
+    if (!blocks?.some(block => block.type === 'attachment' && !block.payload?.locked)) continue;
+    const nextBlocks = blocks.map((block) => {
+      if (block.type !== 'attachment' || !block.payload || block.payload.locked) return block;
+      const upload = buildTaskAttachmentUploadInteraction(block.payload as TaskAttachmentPayload);
+      if (upload) uploads.push(upload);
+      return { ...block, payload: { ...block.payload, locked: true } };
+    });
+    chatStore.patchMessageById(message.id, { blocks: nextBlocks });
+  }
+  if (!uploads.length) return existing;
+  if (!existing) return uploads.length === 1 ? uploads[0] : uploads;
+  return [...(Array.isArray(existing) ? existing : [existing]), ...uploads];
 }
 
 /**
@@ -2128,6 +2212,7 @@ function handleHostVisible() {
 onShow(() => {
   voicePageActive.value = true;
   syncWindowHeight();
+  applyTaskAttachmentResult();
   // 回到本页：解除「被压栈」标记，可见性 / resume 兜底重新对本页生效
   pagePushedAway = false;
   // 页面可见才接管遥控器：注册后原生会拦截按键（含返回键），压在栈里时必须放回去
@@ -2351,12 +2436,14 @@ const startVoiceQueryFromGesture = useVoiceQueryGesture({
         @ask-slot-open="onAskSlotOpen"
         @ask-slot-pick="onAskSlotPick"
         @ask-slot-submit="onAskSlotSubmit"
+        @multi-question-submit="onMultiQuestionSubmit"
         @assistant-navigation-open="onAssistantNavigationOpen"
         @assistant-navigation-confirm="onAssistantNavigationConfirm"
         @assistant-callback-open="onAssistantCallbackOpen"
         @guide-step-open="onGuideStepOpen"
         @guide-suggestion-open="onGuideSuggestionOpen"
         @guide-check-step-select="onGuideCheckStepSelect"
+        @attachment-open="onTaskAttachmentOpen"
         @step-card-ready="focusGuideStepCardAtTop"
         @tts-click="onTtsClick"
         @tts-stop="stopSceneTts"

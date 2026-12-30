@@ -37,12 +37,14 @@ const emit = defineEmits([
   "ask-slot-open",
   "ask-slot-pick",
   "ask-slot-submit",
+  "multi-question-submit",
   "assistant-navigation-open",
   "assistant-navigation-confirm",
   "guide-step-open",
   "guide-suggestion-open",
   "guide-check-step-select",
   "gantt-open",
+  "attachment-open",
 ]);
 
 // 回答正文里的 Markdown 表格与 ECharts 围栏都在此转换为独立 block，统一走专用组件。
@@ -112,7 +114,7 @@ const bodyPending = computed(() => Boolean(props.loading)
   || Boolean(typewriterBusy?.value));
 
 /** 需要等正文打完才出现的选项类块 */
-const OPTION_BLOCK_TYPES = new Set(["ask-slot", "suggestion", "guide-suggestion", "assistant-navigation"]);
+const OPTION_BLOCK_TYPES = new Set(["ask-slot", "multi-question", "attachment", "suggestion", "guide-suggestion", "assistant-navigation"]);
 
 /**
  * 正文里的图片 / 视频（image / video）：按位置等前面的正文打完再挂载。
@@ -175,14 +177,16 @@ const renderItems = computed(() => {
   );
   // 任务协同不渲染 voice 块，但它们仍先用上面的 stripVoiceFromAnswers 把正文里重复的导语剔掉
   const visibleVoiceBlocks = renderVoiceBlock ? voiceBlocks : [];
-  const slotBlocks = rest.filter(block => block.type === "ask-slot");
+  // 追问 / 多问 / 任务附件卡固定追加在回答内容最底部（与 ask-slot 同一条规则）
+  const trailingTypes = new Set(["ask-slot", "multi-question", "attachment"]);
+  const slotBlocks = rest.filter(block => trailingTypes.has(block.type));
   /**
    * 先按完整块序列确定正文分组，延后展示只在模板里控制。
    * 不能在这里按 bodyPending 摘掉参考资料/图片/选项：它们可能夹在两段 answer 中间，
    * 摘掉会合并 answer-group，放回又拆开，后半段正文被反复卸载/挂载并重启打字机，
    * 导致 typing 计数无法归零，参考资料和推荐问题始终不能稳定出现。
    */
-  const contentBlocks = rest.filter(block => block.type !== "ask-slot");
+  const contentBlocks = rest.filter(block => !trailingTypes.has(block.type));
   const trailingSlots = slotBlocks;
 
   // 海报模式（noAnswerGroup）：answer/chart 逐块渲染，不使用 answer-group 分组，
@@ -340,6 +344,11 @@ function onAskSlotSubmit(payload) {
   emit("ask-slot-submit", payload);
 }
 
+/** 多问卡片逐题提交：interaction 继续上抛给页面随请求回传 */
+function onMultiQuestionSubmit(payload) {
+  emit("multi-question-submit", payload);
+}
+
 function onAssistantNavigationOpen(payload) {
   emit("assistant-navigation-open", payload);
 }
@@ -364,6 +373,11 @@ function onGuideCheckStepSelect(payload: GuideStepSelectEvent) {
 /** 点调度视图入口卡：整包数据继续上抛给页面 */
 function onGanttOpen(payload) {
   emit("gantt-open", payload);
+}
+
+/** 点任务附件卡：payload + 块 id 继续上抛，由页面记下回写目标并跳上传页 */
+function onAttachmentOpen(payload, blockId) {
+  emit("attachment-open", payload, blockId);
 }
 
 /**
@@ -443,12 +457,14 @@ watch(
         @ask-slot-open="onAskSlotOpen"
         @ask-slot-pick="onAskSlotPick"
         @ask-slot-submit="onAskSlotSubmit"
+        @multi-question-submit="onMultiQuestionSubmit"
         @assistant-navigation-open="onAssistantNavigationOpen"
         @assistant-navigation-confirm="onAssistantNavigationConfirm"
         @guide-step-open="onGuideStepOpen"
         @guide-suggestion-open="onGuideSuggestionOpen"
         @guide-check-step-select="onGuideCheckStepSelect"
         @gantt-open="onGanttOpen"
+        @attachment-open="onAttachmentOpen"
       />
       <slot
         v-if="item.type === 'tips' && item.id === lastTipId && item.payload.processSubtitle"

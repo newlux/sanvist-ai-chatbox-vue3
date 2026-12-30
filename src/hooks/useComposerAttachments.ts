@@ -1,8 +1,8 @@
-import type { ChatFile } from "@/api/chat/types";
+import type { ChatFile, TaskAttachmentFile } from "@/api/chat/types";
 import type { ChatMessageAttachment } from "@/stores/chat-types";
 import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { uploadChatFile } from "@/api/chat";
+import { CHAT_FILE_UPLOAD_PATH, uploadChatFile } from "@/api/chat";
 import { useUserStore } from "@/stores";
 
 import { createLogger } from "@/utils/logger";
@@ -18,6 +18,8 @@ import {
 const logger = createLogger("attachments");
 
 export const MAX_ATTACHMENT_COUNT = 3;
+/** 独立附件上传页的图片上限：3×3 九宫格 */
+export const MAX_TASK_ATTACHMENT_COUNT = 9;
 
 /** 附件来源：前端三选项弹窗的三项，外加容器原生的合并入口 */
 export type AttachmentSource = "camera" | "album" | "file" | "native";
@@ -113,6 +115,10 @@ export interface ComposerAttachment {
    * 这里保留选择器给的原始地址（blob: / tempFilePath），供 uploadFile 使用。
    */
   uploadPath?: string;
+  /** COS 对象键：任务附件确认上传时要回传后端，presignedUrl 不能代替 */
+  objectKey?: string;
+  /** COS 公网地址：与 objectKey 一起回传 */
+  fileUrl?: string;
 }
 
 interface LocalSelectedFile {
@@ -282,21 +288,63 @@ export function formatAttachmentStatus(attachment: ComposerAttachment) {
   return formatFileSize(attachment.size) || "已上传";
 }
 
+export interface ComposerAttachmentsOptions {
+  /**
+   * 上传地址（相对路径）：独立附件上传页改走 COS 时传 `tools/cos/upload`；
+   * 不传仍走对话附件的默认网关 `/proxy/v1/files/upload`。
+   */
+  uploadPath?: string;
+  /**
+   * 预置的已上传图片：从任务附件卡再次进入上传页时反显上一次的结果，
+   * url（presignedUrl）用于展示，objectKey / fileUrl 留给确认提交。
+   */
+  initialFiles?: TaskAttachmentFile[];
+}
+
 /**
  * 输入栏的附件选择与上传：
  * - 原生 mPaaS 可用：走原生 imageChoose（原生弹窗完成选择 + 原生完成上传，恒 uploaded）
  * - 原生不可用（低版本系统 / 普通 H5 / bridge 未注入）：降级到 uni 标准选择 + /files/upload 上传
  */
-export function useComposerAttachments() {
+export function useComposerAttachments(maxAttachmentCount = MAX_ATTACHMENT_COUNT, options: ComposerAttachmentsOptions = {}) {
   const { t } = useI18n();
+  /** 上传接口相对路径：独立附件上传页可切到 COS，其它场景保持原网关 */
+  const uploadPath = String(options.uploadPath || CHAT_FILE_UPLOAD_PATH);
   const userStore = useUserStore();
+  const maxCount = Math.max(1, Math.floor(maxAttachmentCount));
 
   function toastLimit() {
-    uni.showToast({ title: t("attachment-limit", { count: MAX_ATTACHMENT_COUNT }), icon: "none" });
+    uni.showToast({ title: t("attachment-limit", { count: maxCount }), icon: "none" });
   }
   const attachments = ref<ComposerAttachment[]>([]);
   /** 缩略图转换是独立异步线：发送前要等它落地，否则消息里回显的还是 blob: 灰块 */
   const previewTasks = new Map<string, Promise<void>>();
+
+  /**
+   * 预置已上传图片（再次进入上传页时反显）：
+   * 直接把状态置成 uploaded，不再走一次上传；展示用 presignedUrl，提交信息原样带上。
+   */
+  (Array.isArray(options.initialFiles) ? options.initialFiles : [])
+    .slice(0, maxCount)
+    .forEach((file, index) => {
+      const url = String(file?.url || file?.fileUrl || "");
+      if (!url) return;
+      const extension = getFileExtension("", url) || "png";
+      attachments.value.push({
+        localId: createAttachmentLocalId(),
+        fileId: "",
+        localPath: url,
+        url,
+        name: `图片-${index + 1}.${extension}`,
+        size: 0,
+        extension,
+        mimeType: "",
+        type: "image",
+        status: "uploaded",
+        objectKey: file.objectKey ? String(file.objectKey) : undefined,
+        fileUrl: file.fileUrl ? String(file.fileUrl) : undefined,
+      });
+    });
 
   const hasAttachments = computed(() => attachments.value.length > 0);
   // 原生路径恒为 uploaded；低版本降级路径存在「上传中 / 上传失败」状态，发送前需校验
@@ -306,7 +354,7 @@ export function useComposerAttachments() {
   const hasFailedAttachments = computed(() =>
     attachments.value.some(item => item.status === "failed"),
   );
-  const isLimitReached = computed(() => attachments.value.length >= MAX_ATTACHMENT_COUNT);
+  const isLimitReached = computed(() => attachments.value.length >= maxCount);
 
   function findAttachment(localId: string) {
     return attachments.value.find(item => item.localId === localId);
@@ -328,17 +376,20 @@ export function useComposerAttachments() {
         // 网关校验非空：游客态没有用户 ID 时用固定占位
         user: String(userStore.userId || "guest"),
         fileType: toUploadFileType(attachment.type),
-      });
+      }, uploadPath);
       // 上传期间用户可能已移除该附件
       const current = findAttachment(localId);
       if (!current) return;
-      // Dify 上传响应：id（file_id）+ source_url；无 id 也无 url 视为失败
+      // 上传响应：Dify 给 id（file_id）+ source_url；COS 给 objectKey + fileUrl + presignedUrl
       const uploadedId = String(uploaded?.id || uploaded?.fileId || "");
-      const uploadedUrl = uploaded?.source_url || uploaded?.url || "";
+      const uploadedUrl = uploaded?.presignedUrl || uploaded?.source_url || uploaded?.url || uploaded?.fileUrl || "";
       if (!uploadedId && !uploadedUrl) throw new Error(t("upload-result-missing-url"));
 
       current.fileId = uploadedId;
       current.url = uploadedUrl;
+      // COS 的 objectKey / fileUrl 留着确认任务附件时回传；presignedUrl 只负责展示
+      if (uploaded?.objectKey) current.objectKey = String(uploaded.objectKey);
+      if (uploaded?.fileUrl) current.fileUrl = String(uploaded.fileUrl);
       current.name = uploaded.name || current.name;
       current.size = Number(uploaded.size) || current.size;
       current.extension = uploaded.extension || current.extension;
@@ -358,7 +409,7 @@ export function useComposerAttachments() {
 
   /** 低版本降级路径：本地选择文件整理成附件并逐个触发上传 */
   function appendSelectedFiles(files: LocalSelectedFile[]) {
-    const remaining = MAX_ATTACHMENT_COUNT - attachments.value.length;
+    const remaining = maxCount - attachments.value.length;
     if (remaining <= 0) {
       toastLimit();
       return;
@@ -437,7 +488,7 @@ export function useComposerAttachments() {
 
     if (!files.length) return;
 
-    const uploadUrl = `${getRequestBaseURL().replace(/\/$/, "")}/proxy/v1/files/upload`;
+    const uploadUrl = `${getRequestBaseURL().replace(/\/$/, "")}${uploadPath.startsWith("/") ? uploadPath : `/${uploadPath}`}`;
     const headers = getRequestHeaders();
     const uploaded = await aiFileUploadNative({
       uploadUrl,
@@ -450,7 +501,7 @@ export function useComposerAttachments() {
       return;
     }
 
-    const remaining = MAX_ATTACHMENT_COUNT - attachments.value.length;
+    const remaining = maxCount - attachments.value.length;
     if (remaining <= 0) {
       toastLimit();
       return;
@@ -499,7 +550,7 @@ export function useComposerAttachments() {
       return;
     }
 
-    const count = Math.max(1, Math.min(limit ?? MAX_ATTACHMENT_COUNT, MAX_ATTACHMENT_COUNT - attachments.value.length));
+    const count = Math.max(1, Math.min(limit ?? maxCount, maxCount - attachments.value.length));
     // 选择器是异步弹窗，必须等它回调后再返回：调用方（步骤卡附件入口）选完要立刻判断有没有选中
     await new Promise<void>((resolve) => {
       uni.chooseImage({
@@ -551,7 +602,7 @@ export function useComposerAttachments() {
     // 同 chooseImagesViaUni：等文件选择器回调后再返回
     await new Promise<void>((resolve) => {
       chooseFile({
-        count: Math.max(1, MAX_ATTACHMENT_COUNT - attachments.value.length),
+        count: Math.max(1, maxCount - attachments.value.length),
         type: "all",
         // 选择器层面先过滤一轮（个别环境不认这个参数，appendSelectedFiles 还有一次白名单兜底）
         extension: DEFAULT_ALLOWED_EXTENSIONS.map(ext => `.${ext}`),
@@ -581,7 +632,7 @@ export function useComposerAttachments() {
    * - 普通浏览器：uni.chooseImage + /files/upload
    */
   async function chooseImages(sourceType: Array<"album" | "camera">, limit?: number) {
-    const count = Math.max(1, Math.min(limit ?? MAX_ATTACHMENT_COUNT, MAX_ATTACHMENT_COUNT - attachments.value.length));
+    const count = Math.max(1, Math.min(limit ?? maxCount, maxCount - attachments.value.length));
 
     // 等待 bridge 注入窗口，判断是否在 mPaaS 容器（WebView）里
     const bridge = await waitForMpaas(2000);
@@ -642,7 +693,7 @@ export function useComposerAttachments() {
    * - 普通浏览器：uni.chooseFile + /files/upload
    */
   async function chooseFilesFromNative() {
-    const count = Math.max(1, MAX_ATTACHMENT_COUNT - attachments.value.length);
+    const count = Math.max(1, maxCount - attachments.value.length);
 
     // 等待 bridge 注入窗口，判断是否在 mPaaS 容器（WebView）里
     const bridge = await waitForMpaas(2000);
@@ -695,13 +746,13 @@ export function useComposerAttachments() {
   }
 
   /**
-   * 取出可提交的附件并清空输入栏。
+   * 读取可提交的附件，不清空当前列表。
    * 对话 files 一律以 `remote_url` 提交，url 取上传接口返回的 source_url
    * （mPaaS 原生 aiFileUpload / H5 /files/upload 两个来源同一口径）；
    * 仅当 source_url 缺失时才退回 `local_file` + upload_file_id。
    * meta 多带本地路径与名称体积，用于当前消息气泡展示。
    */
-  function takeUploadedFiles(): { files: ChatFile[]; meta: ChatMessageAttachment[] } {
+  function getUploadedFiles(): { files: ChatFile[]; meta: ChatMessageAttachment[] } {
     const uploaded = attachments.value.filter(item =>
       item.status === "uploaded" && Boolean(item.url || item.fileId),
     );
@@ -726,8 +777,29 @@ export function useComposerAttachments() {
       size: item.size,
       mimeType: item.mimeType,
     }));
-    clearAttachments();
     return { files, meta };
+  }
+
+  /** 取出可提交的附件并清空输入栏（对话发送沿用原行为） */
+  function takeUploadedFiles(): { files: ChatFile[]; meta: ChatMessageAttachment[] } {
+    const result = getUploadedFiles();
+    clearAttachments();
+    return result;
+  }
+
+  /**
+   * 任务附件提交信息：展示地址（presignedUrl）+ 提交用的 objectKey / fileUrl。
+   * 与 attachments 同序，未上传完成的项不返回。
+   */
+  function getUploadedTaskFiles(): TaskAttachmentFile[] {
+    return attachments.value
+      .filter(item => item.status === "uploaded")
+      .map(item => ({
+        url: item.url || item.localPath,
+        objectKey: item.objectKey,
+        fileUrl: item.fileUrl,
+      }))
+      .filter(item => Boolean(item.url));
   }
 
   /**
@@ -740,7 +812,7 @@ export function useComposerAttachments() {
       const url = String(item?.url || "");
       const fileId = String(item?.fileId || "");
       if (!url && !fileId) return;
-      if (attachments.value.length >= MAX_ATTACHMENT_COUNT) {
+      if (attachments.value.length >= maxCount) {
         toastLimit();
         return;
       }
@@ -777,6 +849,8 @@ export function useComposerAttachments() {
     removeAttachment,
     retryAttachment,
     clearAttachments,
+    getUploadedFiles,
+    getUploadedTaskFiles,
     takeUploadedFiles,
   };
 }
