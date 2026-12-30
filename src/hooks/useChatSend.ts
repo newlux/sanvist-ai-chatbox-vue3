@@ -14,6 +14,7 @@ import { markReportVoiceSyncing, saveReportVoiceByStyle } from "@/hooks/useRepor
 import { useChatStore, useSessionStore, useSettingsStore, useSystemStore, useUserStore } from "@/stores";
 import { buildInitialBlocks, consumeChatStream, parseEmergencyTag, parseReportInteraction, parseReportStyleTag, parseRoleTaggedAnswer, parseVoiceStyleTag, parseWorkReportTag } from "@/utils/ai-stream";
 import { buildAskSlotQuery } from "@/utils/ask-slot-query";
+import { normalizeUserTextBreaks } from "@/utils/chat-text";
 import { getCurrentListenReportDate, getCurrentListenReportLanguage } from "@/utils/listen-report";
 
 import { createLogger } from "@/utils/logger";
@@ -1121,7 +1122,9 @@ export function useChatSend(scope?: string, handlers?: {
     attachments?: ChatMessageAttachment[];
     markPreviousStopped?: boolean;
   }) {
-    const text = String(payload?.text ?? chatStore.inputText).trim();
+    // 统一换行符并压掉多余空行：\r\n / \r 在 H5 的 <text> 里会被拆成两次换行，
+    // 连续换行或纯空白行也会把用户气泡撑出空行（见 utils/chat-text）
+    const text = normalizeUserTextBreaks(payload?.text ?? chatStore.inputText);
     const files = payload?.files ?? [];
     const attachments = payload?.attachments ?? [];
     if (!text && !files.length) return;

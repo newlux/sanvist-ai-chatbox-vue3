@@ -11,6 +11,7 @@ import {
   renameConversation,
 } from "@/api/chat";
 import { extractDifyHistoryEventBlocks, extractDifyHistorySpeechText } from "@/utils/ai-stream/dify";
+import { normalizeUserTextBreaks } from "@/utils/chat-text";
 import { parseRepairCallbackSummary } from "@/utils/repair-callback";
 import { isPodcastSession } from "@/utils/session-scene";
 import { useUserStore } from "./user";
@@ -100,7 +101,7 @@ export function mapHistoryMessages(
     const messageId = (item?.id ?? null) as Identifier | null;
     const inputs = item?.inputs && typeof item.inputs === "object" ? item.inputs as Record<string, unknown> : {};
     const isAssistantCallback = inputs.entry_type === "assistant_callback";
-    const userText = String(item?.query || "").trim();
+    const userText = normalizeUserTextBreaks(item?.query);
     // 历史里的回流数据存在 query 上：带 status 的是故障诊断，没有的是快问快答。
     const callbackSummary = isAssistantCallback ? parseRepairCallbackSummary(userText) : null;
     const attachments = mapHistoryAttachments(pickHistoryFileList(item));

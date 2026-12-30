@@ -378,14 +378,19 @@ const shortReplySpacerPx = ref(0);
 /**
  * 每一轮步骤卡「见过的最大高度」（px，按消息 key 记），用作卡片容器的高度下限。
  *
- * 为什么要托住：切步骤是整卡卸载重挂载，切到内容更少的一步时整段内容会变短，
+ * 为什么要托住：点步骤条 / 左右滑动切步是整卡卸载重挂载，切到内容更少的一步时整段内容会变短，
  * 浏览器把滚动位置钳到新的底部 —— 整屏内容（含卡片）就往下跳一截（贴底时从长步骤切回短步骤必现）。
  * 卡在高处不动就要求内容高度不变，所以按这一轮见过的最高卡片把容器撑住：
  * 切到短步骤只是下面留白，视口与卡片都原地不动；切回长步骤高度也没变，同样不跳。
  *
+ * 但「已经确认，进入下一步」是往下推进、卡片会被顶到对话区顶部，并不需要托住高度；
+ * 继续沿用旧一步的最大高度只会在卡片内容与下一条消息之间留下大片空白。
+ * 因此按消息 key 另记一份「是否允许托高」，推进翻页时清零并关掉（见 onStepCardReady）。
+ *
  * 按消息 key 记，不同对话轮次各算各的，互不影响。
  */
 const stepCardMinHeight = ref<Record<string, number>>({});
+const stepCardHoldHeightKeys = ref<Record<string, boolean>>({});
 /** 「垫白再定位」最多连续做几次：布局每次都会变（图标 / 输入栏换成录音条），一次量不准 */
 const PIN_LIFT_MAX_TRIES = 3;
 
@@ -1141,6 +1146,7 @@ watch(
     if (length) return;
     shortReplySpacerPx.value = 0;
     stepCardMinHeight.value = {};
+    stepCardHoldHeightKeys.value = {};
     scrollTopPx.value = 0;
   },
 );
@@ -1273,7 +1279,25 @@ function onGuideCheckStepSelect(messageIndex: number, message: UiChatMessage, pa
  * 滚的是上一张卡，所以真正的滚动时机放在这里。
  * keepPosition=true 时页面保持视口不动（点步骤条 / 滑动切步，不是往下推进）。
  */
-function onStepCardReady(payload?: { keepPosition?: boolean }) {
+function onStepCardReady(
+  payload?: { keepPosition?: boolean },
+  messageIndex?: number,
+  message?: UiChatMessage,
+) {
+  if (message) {
+    const key = stepCardMessageKey(message, messageIndex ?? -1);
+    const hadHeight = stepCardMinHeight.value[key] > 0;
+    // keepPosition=true：点步骤条 / 左右滑动切步，视口原地不动，需要托住高度防跳。
+    // keepPosition=false 且本轮已有过高度：这是「已经确认，进入下一步」推进翻页，
+    // 新卡要顶到对话区顶部，释放旧高度下限，避免卡片下方（与下一条消息之间）留大片空白。
+    const hold = Boolean(payload?.keepPosition) || !hadHeight;
+    stepCardHoldHeightKeys.value = { ...stepCardHoldHeightKeys.value, [key]: hold };
+    if (!hold) {
+      const next = { ...stepCardMinHeight.value };
+      delete next[key];
+      stepCardMinHeight.value = next;
+    }
+  }
   emit("step-card-ready", payload);
 }
 
@@ -1307,14 +1331,17 @@ function onStepCardTts(index: number, msg: UiChatMessage) {
  */
 function onStepCardHeight(messageIndex: number, message: UiChatMessage, height: number) {
   const key = stepCardMessageKey(message, messageIndex);
+  if (stepCardHoldHeightKeys.value[key] === false) return;
   const value = Math.round(Number(height) || 0);
   if (value <= 0 || value <= (stepCardMinHeight.value[key] || 0)) return;
   stepCardMinHeight.value = { ...stepCardMinHeight.value, [key]: value };
 }
 
-/** 卡片容器的高度下限：这一轮见过的最高卡片（没量到就不写内联样式） */
+/** 卡片容器的高度下限：这一轮见过的最高卡片（推进翻页已释放 / 没量到就不写内联样式） */
 function stepCardMinHeightStyle(messageIndex: number, message: UiChatMessage) {
-  const height = stepCardMinHeight.value[stepCardMessageKey(message, messageIndex)];
+  const key = stepCardMessageKey(message, messageIndex);
+  if (stepCardHoldHeightKeys.value[key] === false) return undefined;
+  const height = stepCardMinHeight.value[key];
   return height ? { minHeight: `${height}px` } : undefined;
 }
 
@@ -2051,7 +2078,7 @@ watch(
                   :tts-playing="isActiveRealtimeTts(msg) ? Boolean(realtimeTtsPlaying) : !!msg.ttsPlaying"
                   @guide-check-step-select="onGuideCheckStepSelect(index, msg, $event)"
                   @guide-check-finish="onGuideCheckFinish(index)"
-                  @card-ready="onStepCardReady"
+                  @card-ready="onStepCardReady($event, index, msg)"
                   @card-height="onStepCardHeight(index, msg, $event)"
                   @suggestion-tap="onSuggestionTap($event, index)"
                   @tts-click="onTtsClick(index, $event)"

@@ -9,7 +9,7 @@ import { build } from 'esbuild';
 const temp = await mkdtemp(path.join(tmpdir(), 'sanvist-assistant-routing-'));
 after(() => rm(temp, { recursive: true, force: true }));
 await build({
-  entryPoints: ['src/utils/ai-stream/dify.ts', 'src/utils/ai-stream/chatStreamParser.ts', 'src/utils/ai-stream/role-tag.ts', 'src/utils/ai-stream/voice-style-tag.ts', 'src/utils/ask-slot-query.ts'],
+  entryPoints: ['src/utils/ai-stream/dify.ts', 'src/utils/ai-stream/chatStreamParser.ts', 'src/utils/ai-stream/role-tag.ts', 'src/utils/ai-stream/voice-style-tag.ts', 'src/utils/ask-slot-query.ts', 'src/utils/chat-text.ts'],
   outdir: temp, bundle: true, platform: 'node', format: 'esm', outExtension: { '.js': '.mjs' },
   define: { 'import.meta.env': '{}' },
 });
@@ -19,6 +19,7 @@ const { applyEventToBlocks } = await load('ai-stream/chatStreamParser.mjs');
 const { parseRoleTaggedAnswer } = await load('ai-stream/role-tag.mjs');
 const { parseVoiceStyleTag } = await load('ai-stream/voice-style-tag.mjs');
 const { buildAskSlotQuery } = await load('ask-slot-query.mjs');
+const { normalizeUserTextBreaks } = await load('chat-text.mjs');
 function parse(component, split = false) {
   const normalize = createDifyEventNormalizer();
   const source = `<COMPONENT>${JSON.stringify(component)}</COMPONENT>`;
@@ -668,4 +669,15 @@ test('历史对话按 /proxy/v1/messages 的 events 顺序还原正文、图文�
   assert.equal(blocks[5].payload.evidence[0].url, 'https://example.com/manual.pdf');
   assert.equal(blocks[6].payload.options[0].label, '继续');
   assert.equal(extractDifyHistorySpeechText(events, refs), '播报稿');
+});
+
+test('用户提问换行清洗：统一 CRLF/CR 并去掉多余空行，只保留单次换行', () => {
+  assert.equal(
+    normalizeUserTextBreaks('后配重托盘和配重块怎么自己挂到端转台\r\n尾部？ 3200T.'),
+    '后配重托盘和配重块怎么自己挂到端转台\n尾部？ 3200T.',
+  );
+  assert.equal(normalizeUserTextBreaks('第一行\r第二行'), '第一行\n第二行');
+  assert.equal(normalizeUserTextBreaks('第一行\n\n第二行'), '第一行\n第二行');
+  assert.equal(normalizeUserTextBreaks('第一行\n   \n第二行  \n'), '第一行\n第二行');
+  assert.equal(normalizeUserTextBreaks('  \n第一行\n\n  '), '第一行');
 });
