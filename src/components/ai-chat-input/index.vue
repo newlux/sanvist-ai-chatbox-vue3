@@ -2082,12 +2082,12 @@ onBeforeUnmount(() => {
   width: 100%;
   min-height: 40rpx;
   max-height: 160rpx;
-  overflow-y: auto;
+  // 外壳不参与滚动：超过 4 行的滚动交给内层原生 textarea，
+  // 否则外壳带 overflow-y:auto 会抢走手机上的滑动手势却无内容可滚
+  overflow: hidden;
   line-height: 40rpx;
   font-size: 28rpx; // 14px
   color: #ffffff;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
   background: transparent;
   box-sizing: border-box;
 }
@@ -2095,15 +2095,22 @@ onBeforeUnmount(() => {
 /* uni H5 的 <textarea> 是 uni-textarea 外壳 + 内层原生 textarea，
    滚动条可能长在内层，外壳与内层一起隐藏，不影响滚动 */
 .input-bar__textarea::-webkit-scrollbar,
-.input-bar__textarea :deep(textarea)::-webkit-scrollbar {
+.input-bar__textarea :deep(.uni-textarea-textarea)::-webkit-scrollbar {
   display: none;
   width: 0;
   height: 0;
 }
 
-.input-bar__textarea :deep(textarea) {
+/* 注意：不能用 :deep(textarea) —— uni 编译器会把标签名改写成 uni-textarea，
+   生成的「.input-bar__textarea uni-textarea」匹配不到内层原生 textarea，
+   手机上超过 4 行就滚不动。按类名直接命中内层并显式开启触摸滚动。 */
+.input-bar__textarea :deep(.uni-textarea-textarea) {
   height: 100%;
   box-sizing: border-box;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior: contain;
   scrollbar-width: none;
   -ms-overflow-style: none;
 }

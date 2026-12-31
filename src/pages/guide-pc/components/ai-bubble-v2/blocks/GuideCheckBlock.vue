@@ -6,7 +6,9 @@ import iconCopy from "@/assets/img/icon-action-copy.svg";
 import iconRadioOn from "@/assets/img/icon-action-radio-on.svg";
 import iconShare from "@/assets/img/icon-action-share.svg";
 import saniIcon from "@/assets/img/icon-sani.png";
+import { i18n } from "@/i18n";
 import { useSettingsStore } from "@/stores";
+import { isEnglishChatText } from "@/utils/chat-text";
 import { normalizeGuideUrl } from "@/utils/guide-content";
 import { consumeStepTtsSwitch, consumeSummaryTts, requestStepTtsSwitch } from "@/utils/guide-step-tts";
 import { stripOptionPrefix } from "@/utils/option-label";
@@ -85,7 +87,7 @@ provide("ai-bubble-pc", computed(() => props.pc));
 
 /** 语音播报总开关（ai-chat-header 喇叭）只掐「自动播报」链路：关掉时自动续播不再出声，手动按钮照常 */
 const settingsStore = useSettingsStore();
-const { t } = useI18n();
+const { t, locale } = useI18n();
 
 /** 卡片根节点：分享时整卡截图用（uni 的 view 在部分端会包一层组件实例） */
 const rootRef = ref<HTMLElement | { $el?: HTMLElement } | null>(null);
@@ -144,6 +146,21 @@ const doneStatusText = computed(() =>
 const stepIndex = computed(() => Math.max(0, Number(props.payload?.step_index) || 0));
 const stepTotal = computed(() => Math.max(0, Number(props.payload?.step_total) || 0));
 const showStep = computed(() => stepTotal.value > 0 && stepIndex.value > 0);
+/** 「步骤 i/n」计数标签：界面英文或卡片正文英文时显示 Step i/n（见 isEnglishChatText） */
+const stepCounterText = computed(() => {
+  const index = stepIndex.value;
+  const total = stepTotal.value;
+  const english = String(locale.value || "").toLowerCase().startsWith("en")
+    || isEnglishChatText([
+      String(props.payload?.note || ""),
+      String(props.payload?.title || ""),
+      content.value,
+      question.value,
+    ]);
+  return english
+    ? i18n.global.t("guide-step-counter", { index, total }, { locale: "en_US" })
+    : t("guide-step-counter", { index, total });
+});
 /**
  * 进度：轨道按步等分，只亮「当前这一步」，不累积已完成的步。
  * 只显示当前步是为了让「我在第几步」一眼可见（累积填充读起来像总进度条，
@@ -322,7 +339,7 @@ function resolveRootElement(): HTMLElement | null {
         {{ headerTitle }}
       </text>
       <text v-if="showStep" class="guide-check-block__step">
-        {{ t("guide-step-counter", { index: stepIndex, total: stepTotal }) }}
+        {{ stepCounterText }}
       </text>
     </view>
 

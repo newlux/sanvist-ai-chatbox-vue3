@@ -7,7 +7,9 @@ import iconCopy from "@/assets/img/icon-action-copy.svg";
 import iconShare from "@/assets/img/icon-action-share.svg";
 import MarkdownRenderer from "@/components/markdown-renderer/index.vue";
 import { useTypewriter } from "@/hooks/useTypewriter";
+import { i18n } from "@/i18n";
 import { useSettingsStore } from "@/stores";
+import { isEnglishChatText } from "@/utils/chat-text";
 import { normalizeGuideUrl } from "@/utils/guide-content";
 import { consumeStepCardKeepPosition, requestStepCardKeepPosition } from "@/utils/guide-step-card-focus";
 import { consumeStepTtsSwitch, consumeSummaryTts, requestStepTtsSwitch } from "@/utils/guide-step-tts";
@@ -90,7 +92,7 @@ provide("ai-bubble-dark", computed(() => props.dark));
 
 /** 语音播报总开关（ai-chat-header 喇叭）只掐「自动播报」链路：关掉时自动续播不再出声，手动按钮照常 */
 const settingsStore = useSettingsStore();
-const { t } = useI18n();
+const { t, locale } = useI18n();
 
 /** 卡片根节点：分享时整卡截图用（uni 的 view 在部分端会包一层组件实例） */
 const rootRef = ref<HTMLElement | { $el?: HTMLElement } | null>(null);
@@ -134,6 +136,25 @@ const isSummaryMode = computed(() => Boolean(summary.value));
 const stepIndex = computed(() => Math.max(0, Number(props.payload?.step_index) || 0));
 const stepTotal = computed(() => Math.max(0, Number(props.payload?.step_total) || 0));
 const showStep = computed(() => stepTotal.value > 0 && stepIndex.value > 0);
+/**
+ * 「步骤 i/n」计数标签：界面已是英文，或卡片正文由后端按英文生成时都用英文。
+ * 后端语言与界面 i18n 可能不一致（宿主 Lang / 历史卡片 / 英文提问），
+ * 只看 locale 会让英文步骤卡里夹一个中文「步骤」（见 isEnglishChatText）。
+ */
+const stepCounterText = computed(() => {
+  const index = stepIndex.value;
+  const total = stepTotal.value;
+  const english = String(locale.value || "").toLowerCase().startsWith("en")
+    || isEnglishChatText([
+      String(props.payload?.note || ""),
+      String(props.payload?.title || ""),
+      content.value,
+      question.value,
+    ]);
+  return english
+    ? i18n.global.t("guide-step-counter", { index, total }, { locale: "en_US" })
+    : t("guide-step-counter", { index, total });
+});
 
 /* —— 打字机（与回答气泡同一套 useTypewriter）——
    步骤正文与小结都是一次性下发的（guide_check 事件带完整 payload），整块刷出会把卡片
@@ -446,7 +467,7 @@ function resolveRootElement(): HTMLElement | null {
         {{ headerTitle }}
       </text>
       <text v-if="showStep" class="guide-check-block__step">
-        {{ t("guide-step-counter", { index: stepIndex, total: stepTotal }) }}
+        {{ stepCounterText }}
       </text>
     </view>
 
