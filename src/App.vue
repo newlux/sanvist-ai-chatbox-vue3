@@ -24,7 +24,7 @@ const logger = createLogger("app");
  * 置空时请求不会带 Authorization 头（见 utils/request 的 getRequestHeaders）。
  * 注意：这串会打进产物，正式上线前需要确认是否保留。
  */
-const LOCAL_AUTHORIZATION_FALLBACK = "bearer 1d63141f-aec3-4e41-bb53-9b6582393a85";
+const LOCAL_AUTHORIZATION_FALLBACK = "bearer afb1bccf-82e3-4a7d-8336-d088f97e65b6";
 
 type StartupQuery = Record<string, any>;
 

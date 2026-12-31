@@ -17,3 +17,15 @@ export function normalizeUserTextBreaks(value?: string | null): string {
     .join("\n")
     .trim();
 }
+
+/**
+ * 判断一组聊天文案是否为英文：有拉丁字母且不含中日韩文字。
+ *
+ * 步骤卡正文由后端按服务端语言生成，界面 i18n 可能因宿主 Lang / 历史卡片仍是中文；
+ * 仅靠 locale 决定「步骤 i/n」的语种，就会在英文正文里夹一个中文「步骤」。
+ * 这里按卡片自身文案兜底判断，让计数标签跟随卡片内容语言。
+ */
+export function isEnglishChatText(texts: Array<string | null | undefined>): boolean {
+  const joined = texts.filter(Boolean).join(" ");
+  return /[a-z]/i.test(joined) && !/[\u3400-\u9FFF]/.test(joined);
+}

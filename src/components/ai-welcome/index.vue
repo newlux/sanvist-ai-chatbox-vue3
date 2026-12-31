@@ -1119,29 +1119,35 @@ onBeforeUnmount(() => {
   width: 100%;
   min-height: 40rpx;
   max-height: 160rpx;
-  overflow-y: auto;
+  // 外壳不参与滚动：超过 4 行的滚动交给内层原生 textarea，
+  // 否则外壳带 overflow-y:auto 会抢走手机上的滑动手势却无内容可滚
+  overflow: hidden;
   color: #ffffff;
   font-size: 28rpx; // 14px
   line-height: 40rpx;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
   background: transparent;
   box-sizing: border-box;
 }
 
 .welcome__composer-textarea::-webkit-scrollbar,
-.welcome__composer-textarea :deep(textarea)::-webkit-scrollbar {
+.welcome__composer-textarea :deep(.uni-textarea-textarea)::-webkit-scrollbar {
   display: none;
   width: 0;
   height: 0;
 }
 
-/* uni H5 的 <textarea> 实际是 uni-textarea 外壳 + 内层原生 textarea，
-   内层也要吃同一套高度 / 字号，否则会撑到默认 150px */
-.welcome__composer-textarea :deep(textarea) {
+/* uni H5 的 <textarea> 实际是 uni-textarea 外壳 + 内层原生 textarea。
+   注意：不能用 :deep(textarea) —— uni 编译器会把标签名改写成 uni-textarea，
+   生成的「.welcome__composer-textarea uni-textarea」匹配不到内层原生 textarea，
+   手机上超过 4 行就滚不动。这里按类名直接命中内层，并显式开启触摸滚动。 */
+.welcome__composer-textarea :deep(.uni-textarea-textarea) {
   height: 100%;
   min-height: 40rpx;
   box-sizing: border-box;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior: contain;
   color: inherit;
   font-size: inherit;
   line-height: 40rpx;

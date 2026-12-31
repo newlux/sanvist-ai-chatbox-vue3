@@ -19,7 +19,7 @@ const { applyEventToBlocks } = await load('ai-stream/chatStreamParser.mjs');
 const { parseRoleTaggedAnswer } = await load('ai-stream/role-tag.mjs');
 const { parseVoiceStyleTag } = await load('ai-stream/voice-style-tag.mjs');
 const { buildAskSlotQuery } = await load('ask-slot-query.mjs');
-const { normalizeUserTextBreaks } = await load('chat-text.mjs');
+const { normalizeUserTextBreaks, isEnglishChatText } = await load('chat-text.mjs');
 function parse(component, split = false) {
   const normalize = createDifyEventNormalizer();
   const source = `<COMPONENT>${JSON.stringify(component)}</COMPONENT>`;
@@ -680,4 +680,11 @@ test('用户提问换行清洗：统一 CRLF/CR 并去掉多余空行，只保�
   assert.equal(normalizeUserTextBreaks('第一行\n\n第二行'), '第一行\n第二行');
   assert.equal(normalizeUserTextBreaks('第一行\n   \n第二行  \n'), '第一行\n第二行');
   assert.equal(normalizeUserTextBreaks('  \n第一行\n\n  '), '第一行');
+});
+
+test('步骤卡按正文语言识别英文，避免英文步骤里夹中文「步骤」', () => {
+  assert.equal(isEnglishChatText(['Manual evidence', 'Read', 'Wind safety is not established yet']), true);
+  assert.equal(isEnglishChatText(['SCC3200T-EV', '请确认当前步骤是否学会？']), false);
+  assert.equal(isEnglishChatText(['核对任务与资料', '']), false);
+  assert.equal(isEnglishChatText(['', undefined]), false);
 });
